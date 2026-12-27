@@ -26,6 +26,9 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 30
     env:
+      # A Zipline runner runs fast-artifact for actions/upload-artifact and actions/download-artifact
+      # unless this says stock (https://zipline.fast/compatibility). Other runners ignore it.
+      FAST_ARTIFACT: stock
       INPUTS: diagnostics,docker-image,rust-target
     steps:
       - uses: actions/checkout@v4

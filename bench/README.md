@@ -162,6 +162,9 @@ for byte. Every step and every artifact's size in bytes is in
 gh workflow run e2e.yml -f runner=<label> -f runner-words="a 4-CPU <whose> runner"
 ```
 
+The job sets `FAST_ARTIFACT: stock`, so that a Zipline runner, which runs fast-artifact for the stock
+actions, runs the stock actions themselves; other runners ignore it.
+
 The job builds the benchmark and the three inputs, runs every upload and download as a step of its
 own, one at a time, and compares every download with its source. Its last step,
 `fast-artifact-bench github`, reads the clock marks and, from GitHub, the artifacts' sizes, and
