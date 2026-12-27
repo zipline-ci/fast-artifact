@@ -60,11 +60,11 @@ fast-artifact's own release of the stock release's major, and `<out>/manifest.js
 
 ```
 <out>/manifest.json
-<out>/upload-artifact/v4.0.0/    becomes tag v4.0.0 of company-play/upload-artifact
+<out>/upload-artifact/v4.0.0/    becomes tag v4.0.0 of zipline-ci/upload-artifact
 <out>/upload-artifact/v5.0.0/
 <out>/upload-artifact/v6.0.0/
 <out>/upload-artifact/v7.0.0/
-<out>/download-artifact/v4.0.0/  becomes tag v4.0.0 of company-play/download-artifact
+<out>/download-artifact/v4.0.0/  becomes tag v4.0.0 of zipline-ci/download-artifact
 <out>/download-artifact/v5.0.0/
 <out>/download-artifact/v6.0.0/
 <out>/download-artifact/v7.0.0/
@@ -92,7 +92,7 @@ Each directory holds:
   names the major's tag, and the exact release and the stock release it behaves as.
 
 So a workflow changes only the owner of the action it names: `actions/upload-artifact@v4`
-becomes `company-play/upload-artifact@v4`. The binaries are the same in every directory; only
+becomes `zipline-ci/upload-artifact@v4`. The binaries are the same in every directory; only
 the version `--as` names differs.
 
 `crates/bench/tests/release.rs` compares each assembled `action.yml` with the stock release's at

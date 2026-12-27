@@ -96,7 +96,7 @@ pub const ACTIONS: [&str; 2] = ["upload", "download"];
 const NESTED: [&str; 2] = ["path.join(__dirname, '..', 'dist',", "[path.basename(__dirname)]"];
 
 /// The organization the release repositories belong to.
-pub const OWNER: &str = "company-play";
+pub const OWNER: &str = "zipline-ci";
 
 /// The file beside a release's action directories that lists them ([`Listed`]).
 pub const MANIFEST: &str = "manifest.json";
@@ -106,7 +106,7 @@ pub const MANIFEST: &str = "manifest.json";
 pub struct Listed {
     /// The directory under the release's `out`: `upload-artifact/v4.0.0`.
     pub directory: String,
-    /// The release repository it becomes a tag of: `company-play/upload-artifact`.
+    /// The release repository it becomes a tag of: `zipline-ci/upload-artifact`.
     pub repository: String,
     /// The exact tag it becomes, which never moves: `v4.0.0`.
     pub tag: String,
@@ -134,7 +134,7 @@ impl Listed {
 }
 
 /// The directory of `release`'s action under a release's `out`: `<out>/upload-artifact/v4.0.0`,
-/// which is exact tag `v4.0.0` of `company-play/upload-artifact`.
+/// which is exact tag `v4.0.0` of `zipline-ci/upload-artifact`.
 pub fn release_dir(out: &Path, release: &Release) -> PathBuf {
     out.join(release.action.repo()).join(release.ours_tag())
 }
@@ -222,7 +222,7 @@ pub fn action_yml(release: &'static Release, (ours, path): (&str, &Path)) -> Res
 }
 
 /// Where this repository's files are read from in a release repository's README.
-const RAW: &str = "https://raw.githubusercontent.com/company-play/fast-artifact/main";
+const RAW: &str = "https://raw.githubusercontent.com/zipline-ci/fast-artifact/main";
 
 /// The README of `release`'s action: the chart with `chart` as its text, then the title and the
 /// line to change, which names the major's tag.
@@ -367,7 +367,7 @@ mod tests {
             let root = release_dir(&out, release);
             assert_eq!(root, out.join(&listed.directory));
             let (repository, stock) =
-                (format!("company-play/{}", release.action.repo()), format!("actions/{}@{}", release.action.repo(), release.tag()));
+                (format!("zipline-ci/{}", release.action.repo()), format!("actions/{}@{}", release.action.repo(), release.tag()));
             assert_eq!(
                 (
                     listed.repository.as_str(),
@@ -396,7 +396,7 @@ mod tests {
             let readme = fs::read_to_string(root.join("README.md")).unwrap();
             let (name, major) = (release.action.repo(), &listed.major);
             assert!(
-                readme.contains(&format!("```diff\n- - uses: actions/{name}@{major}\n+ - uses: company-play/{name}@{major}\n```")),
+                readme.contains(&format!("```diff\n- - uses: actions/{name}@{major}\n+ - uses: zipline-ci/{name}@{major}\n```")),
                 "{readme}"
             );
             assert!(readme.contains(&format!("This is {}, the {major} line", listed.tag)), "{readme}");
@@ -406,7 +406,7 @@ mod tests {
             assert!(readme.contains(&format!("{RAW}/docs/bench-{step}-dark.svg")));
             assert!(readme.contains(&format!("{RAW}/docs/bench-{step}-light.svg\" alt=\"{chart}\"")), "{readme}");
             assert!(
-                readme.starts_with("<a href=\"https://github.com/company-play/fast-artifact/blob/main/bench/README.md#numbers\">"),
+                readme.starts_with("<a href=\"https://github.com/zipline-ci/fast-artifact/blob/main/bench/README.md#numbers\">"),
                 "{readme}"
             );
             assert!(readme.is_ascii() && readme.contains("Built by [Zipline]"), "{readme}");
