@@ -244,7 +244,7 @@ fn readme(release: &Release, chart: &str) -> String {
          It is a release of [fast-artifact]({source}): the\n\
          action's definition, the file that starts it, and its binaries for Linux and macOS, x64 and\n\
          arm64. The source, the benchmark and its numbers are there.\n\n\
-         Built by [Zipline](https://compute.play.fast): GitHub Actions runners you switch to by\n\
+         Built by [Zipline](https://zipline.fast): GitHub Actions runners you switch to by\n\
          changing `runs-on`, billed per millisecond.\n"
     )
 }

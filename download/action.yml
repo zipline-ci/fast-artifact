@@ -1,6 +1,6 @@
 name: 'fast-artifact download'
 description: 'Download build artifacts like actions/download-artifact, fetched in parallel ranges'
-author: 'Play'
+author: 'Zipline'
 branding:
   icon: 'download-cloud'
   color: 'blue'
