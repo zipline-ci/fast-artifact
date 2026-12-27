@@ -50,7 +50,7 @@ can all read them.
   <img src="docs/bench-light.svg" alt="Lower is better. Playwright, Docker, Rust. GitHub's artifact actions vs fast-artifact. Upload: 19.64 s vs 4.01 s. Download: 40.06 s vs 6.70 s." width="900">
 </picture>
 
-Built by [Zipline](https://compute.play.fast), which offers GitHub Actions runners billed per millisecond.
+Built by [Zipline](https://zipline.fast), which offers GitHub Actions runners billed per millisecond.
 
 ---
 
