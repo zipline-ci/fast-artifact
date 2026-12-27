@@ -133,7 +133,7 @@ at the end of this file, between the `bench:start` and `bench:end` comment lines
 Whole steps of one job of the [`e2e` workflow](../.github/workflows/e2e.yml) on a 4-CPU runner
 (Zipline `play-4vcpu`, Ubuntu 24.04), against GitHub's artifact service:
 `actions/upload-artifact@v7` and `actions/download-artifact@v8` next to the released
-`company-play/upload-artifact` and `company-play/download-artifact` at the release the workflow names, defaults on both sides, one step at a time, on three artifacts. GitHub records a step's
+`zipline-ci/upload-artifact` and `zipline-ci/download-artifact` at the release the workflow names, defaults on both sides, one step at a time, on three artifacts. GitHub records a step's
 time to the second, so the job takes its own: a step before each measured step, and one after the
 last, only writes the clock, and a step's time is from the one before it to the one after it. That
 is the step whole, with the runner's work between steps, which both sides pay alike. Each side

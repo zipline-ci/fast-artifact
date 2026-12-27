@@ -25,13 +25,13 @@ Keep the major version you already use. Change either `uses` line or both.
 
 ```diff
 - - uses: actions/upload-artifact@v7
-+ - uses: company-play/upload-artifact@v7
++ - uses: zipline-ci/upload-artifact@v7
     with:
       name: build
       path: dist/
 
 - - uses: actions/download-artifact@v8
-+ - uses: company-play/download-artifact@v8
++ - uses: zipline-ci/download-artifact@v8
     with:
       name: build
       path: dist/

@@ -14,7 +14,7 @@ Issues and pull requests are welcome.
 ## Cutting a release
 
 A release is one commit for each changed major, in the release repository of its action,
-`company-play/upload-artifact` or `company-play/download-artifact`: the action's definition at
+`zipline-ci/upload-artifact` or `zipline-ci/download-artifact`: the action's definition at
 the root, the file that starts it, and the binaries in `dist/`. Each such commit has an exact tag
 of its own, numbered within its major (`v4.0.0`, then `v4.0.1`, and so on, never a stock
 release's number), and the major's tag (`v4`) moves to it. `uses:` names those repositories and a
