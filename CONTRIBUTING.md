@@ -45,7 +45,9 @@ release, the stock release it behaves as and that release's commit.
    GitHub release of each new exact tag, the newest of each repository with "Publish this Action
    to the GitHub Marketplace" ticked; this repository's tag `v<fast-artifact version>` at the
    commit the binaries were built from, with its GitHub release and the binaries' SHA-256
-   (`shasum -a 256 dist/*` in any action directory); and a run of the `e2e` workflow, which
-   measures the newest releases (`bench/README.md`), with the results it keeps committed.
+   (`shasum -a 256 dist/*` in any action directory).
+4. Update the action commit pins in [the benchmark](.github/workflows/e2e.yml) to the new
+   releases and the stock versions they match. Run `e2e` and commit the results it keeps
+   (`bench/README.md`).
 
 By contributing you agree that your contribution is under the MIT license of this repository.
