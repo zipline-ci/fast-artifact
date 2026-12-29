@@ -158,7 +158,11 @@ pub struct Rest {
 impl Rest {
     /// A client calling as `config` says; it follows no redirect.
     pub fn new(config: RestConfig) -> Self {
-        let builder = Agent::config_builder().http_status_as_error(false).max_redirects(0).user_agent(config.user_agent.as_str());
+        let builder = Agent::config_builder()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .user_agent(config.user_agent.as_str())
+            .tls_config(http::tls());
         let agent = http::silent_after(builder, config.silence).build().into();
         Self { agent, config }
     }
