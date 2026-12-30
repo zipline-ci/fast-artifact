@@ -730,7 +730,8 @@ fn from_step_dir(side: &Side, args: &[&str], (env, gone): (BTreeMap<String, Stri
     let dir = side.job.workspace.join("step");
     fs::create_dir_all(&dir).unwrap();
     let script = if gone { "cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"" } else { "cd \"$1\" && shift && exec \"$@\"" };
-    let out = Command::new("/bin/bash").args(["-c", script, "bash"]).arg(&dir).arg(BINARY).args(args).env_clear().envs(env).output().unwrap();
+    let out =
+        Command::new("/bin/bash").args(["-c", script, "bash"]).arg(&dir).arg(BINARY).args(args).env_clear().envs(env).output().unwrap();
     if !gone {
         fs::remove_dir(&dir).unwrap();
     }
