@@ -70,12 +70,18 @@ fn round_trip_as(zip: &Path, name: &str, want: BTreeMap<String, Option<Vec<u8>>>
     dest
 }
 
-/// Whether any entry has its sizes in a data descriptor.
-fn described(zip: &Path) -> bool {
+/// The flag of an entry with its sizes in a data descriptor.
+const DESCRIBED: u16 = 1 << 3;
+
+/// The flag of an entry with its name in UTF-8.
+const UTF8: u16 = 1 << 11;
+
+/// Whether any entry has `flag`.
+fn flagged(zip: &Path, flag: u16) -> bool {
     let bytes = fs::read(zip).unwrap();
     let end = zipfmt::read::end_record(&bytes, bytes.len() as u64).unwrap();
     let directory = &bytes[end.offset as usize..(end.offset + end.size) as usize];
-    zipfmt::read::central_directory(directory, end.entries).unwrap().iter().any(|entry| entry.flags & 8 != 0)
+    zipfmt::read::central_directory(directory, end.entries).unwrap().iter().any(|entry| entry.flags & flag != 0)
 }
 
 fn write_zip(bytes: &[u8], name: &str) -> PathBuf {
@@ -192,15 +198,16 @@ fn zips_from_this_repositorys_pack() {
 
 #[test]
 fn zips_from_info_zip() {
-    // Info-ZIP 3.0 stores UTF-8 names without flag 11 or a Unicode path field, so the stock
+    // Info-ZIP 3.0 marks UTF-8 names on some machines and not on others. Unmarked, the stock
     // download reads them as CP437, and so does this.
-    let mut want = listing(source_once());
-    let utf8 = want.remove("with space/\u{65e5}\u{672c}.txt").unwrap();
-    want.insert("with space/\u{b5}\u{f9}\u{d1}\u{b5}\u{a3}\u{bc}.txt".to_owned(), utf8);
+    let mut unmarked = listing(source_once());
+    let utf8 = unmarked.remove("with space/\u{65e5}\u{672c}.txt").unwrap();
+    unmarked.insert("with space/\u{b5}\u{f9}\u{d1}\u{b5}\u{a3}\u{bc}.txt".to_owned(), utf8);
     for (flags, piped, name) in [(&[][..], false, "info-zip"), (&["-0"][..], false, "info-zip-stored"), (&[][..], true, "info-zip-piped")] {
         let zip = info_zip(flags, piped, name);
-        assert_eq!(described(&zip), piped, "{name}: data descriptors only when piped");
-        round_trip_as(&zip, &format!("{name}-out"), want.clone());
+        assert_eq!(flagged(&zip, DESCRIBED), piped, "{name}: data descriptors only when piped");
+        let want = if flagged(&zip, UTF8) { listing(source_once()) } else { unmarked.clone() };
+        round_trip_as(&zip, &format!("{name}-out"), want);
         same_as_stock(stock::ready(), &zip, name);
     }
 }
@@ -211,7 +218,7 @@ fn zips_from_python() {
         [("ZIP_STORED", false, "python-stored"), ("ZIP_DEFLATED", false, "python-deflated"), ("ZIP_DEFLATED", true, "python-piped")]
     {
         let zip = python_zip(method, piped, name);
-        assert_eq!(described(&zip), piped, "{name}: data descriptors only when piped");
+        assert_eq!(flagged(&zip, DESCRIBED), piped, "{name}: data descriptors only when piped");
         round_trip(&zip, &format!("{name}-out"));
         same_as_stock(stock::ready(), &zip, name);
     }
@@ -221,7 +228,7 @@ fn zips_from_python() {
 fn zips_from_the_stock_upload_action() {
     let stock = stock::ready();
     let zip = stock_zip(stock, "stock");
-    assert!(described(&zip), "archiver streams files with data descriptors");
+    assert!(flagged(&zip, DESCRIBED), "archiver streams files with data descriptors");
     // The stock upload leaves empty directories out.
     let mut want = listing(source_once());
     want.retain(|name, _| !name.starts_with("empty-dir"));

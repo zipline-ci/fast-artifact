@@ -724,12 +724,13 @@ const UNCOVERED_CASES: [Uncovered; 11] = [
 ];
 
 /// Runs `fast-artifact <args>` as a step on `side` with `env`, from a directory of its
-/// workspace, which is removed first when `gone`.
+/// workspace, which is removed first when `gone`. Bash, because Ubuntu's `sh` drops the variables
+/// of inputs with a hyphen in their name.
 fn from_step_dir(side: &Side, args: &[&str], (env, gone): (BTreeMap<String, String>, bool)) -> std::process::Output {
     let dir = side.job.workspace.join("step");
     fs::create_dir_all(&dir).unwrap();
     let script = if gone { "cd \"$1\" && rmdir \"$1\" && shift && exec \"$@\"" } else { "cd \"$1\" && shift && exec \"$@\"" };
-    let out = Command::new("/bin/sh").args(["-c", script, "sh"]).arg(&dir).arg(BINARY).args(args).env_clear().envs(env).output().unwrap();
+    let out = Command::new("/bin/bash").args(["-c", script, "bash"]).arg(&dir).arg(BINARY).args(args).env_clear().envs(env).output().unwrap();
     if !gone {
         fs::remove_dir(&dir).unwrap();
     }
