@@ -3,13 +3,16 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, kx_group};
 use ureq::Agent;
 use ureq::config::ConfigBuilder;
 use ureq::http::Response;
+use ureq::tls::TlsConfig;
 use ureq::typestate::AgentScope;
 
 use crate::Error;
@@ -63,6 +66,7 @@ pub(crate) fn agent(user_agent: &str, idle: usize, silence: Duration) -> Agent {
     let builder = Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(user_agent)
+        .tls_config(tls())
         .max_idle_connections(idle.max(1))
         .max_idle_connections_per_host(idle.max(1));
     silent_after(builder, silence).build().into()
@@ -74,6 +78,16 @@ pub(crate) fn silent_after(builder: ConfigBuilder<AgentScope>, silence: Duration
     builder.timeout_resolve(Some(silence)).timeout_connect(Some(silence)).timeout_per_read(Some(silence)).timeout_per_write(Some(silence))
 }
 
+/// TLS whose first hello offers a P-256 key, which GitHub's services and Azure's storage both take.
+/// Of the two keys rustls offers by itself, neither takes the post-quantum hybrid and only the
+/// storage takes P-384, so each new connection to GitHub's services waited one round trip more.
+pub(crate) fn tls() -> TlsConfig {
+    let provider = aws_lc_rs::default_provider();
+    let others = provider.kx_groups.iter().copied().filter(|group| group.name() != kx_group::SECP256R1.name());
+    let kx_groups = [kx_group::SECP256R1].into_iter().chain(others).collect();
+    TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(CryptoProvider { kx_groups, ..provider })).build()
+}
+
 /// An agent for block uploads, keeping one connection open: given up when resolving, connecting
 /// or one write waits `silence`, but never while it waits for its answer, which a block upload's
 /// race watches instead.
@@ -81,6 +95,7 @@ pub(crate) fn sending_agent(user_agent: &str, silence: Duration) -> Agent {
     Agent::config_builder()
         .http_status_as_error(false)
         .user_agent(user_agent)
+        .tls_config(tls())
         .max_idle_connections(1)
         .max_idle_connections_per_host(1)
         .timeout_resolve(Some(silence))
