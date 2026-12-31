@@ -6,10 +6,11 @@
   `third_party/`. The zip is written straight into parallel block uploads, with no temporary file.
   A block upload that runs long, or whose answer is silent for 30 seconds past the time its
   body took to write, is raced by a second request on a new connection.
-- **Download.** The zip's directory is read first, then the artifact is fetched in parallel ranges
-  and files are inflated on every core as their bytes arrive. A range that runs long is raced by a
-  second request, and one on which no byte moves for 30 seconds is read again on a new
-  connection. Each file's checksum and size are verified.
+- **Download.** The zip's directory is read first, then the artifact is fetched in parallel ranges,
+  on more connections the farther GitHub's store is, up to 32, and files are inflated on every
+  core as their bytes arrive. A range that runs long is raced by a second request, and one on
+  which no byte moves for 30 seconds is read again on a new connection. Each file's checksum and
+  size are verified.
 - **Same zip format.** DEFLATE entries, zip64 where needed, UTF-8 names. Nothing a reader has to
   know about.
 

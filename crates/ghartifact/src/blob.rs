@@ -360,6 +360,10 @@ fn probe(agent: &Agent, url: &str, part: Option<(u64, u64)>) -> Result<Head, Mis
     let wrong = |problem: String| Error::Answer { action: ACTION, url: scrub(url), problem };
     let size = total.ok_or_else(|| Miss::Fatal(wrong("the answer states no size".into())))?;
     let (offset, len) = part.filter(|_| status == 206).unwrap_or_default();
+    let stated = header("content-range").unwrap_or_default();
+    if status == 206 && !stated.starts_with(&format!("bytes {offset}-")) {
+        return Err(Miss::Fatal(wrong(format!("asked for bytes from {offset}, got Content-Range '{stated}'"))));
+    }
     let mut bytes = Vec::new();
     let read = response.into_body().into_reader().take(len + 1).read_to_end(&mut bytes);
     read.map_err(|source| Miss::Again(Error::Read { action: ACTION, url: scrub(url), source }))?;

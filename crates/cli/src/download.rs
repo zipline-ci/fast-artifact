@@ -8,8 +8,8 @@
 //! finalized just before, which the listing may not hold yet. Artifacts are
 //! fetched five at a time, as the stock action awaits them, or fifteen small ones, and all are
 //! fetched also after one fails, as the stock action's downloads go on; each is read on parallel
-//! ranges of its signed URL and unpacked as the ranges arrive, or saved as it is when it is not a zip or
-//! `skip-decompress` is on. Its SHA-256 is checked against the listed digest as
+//! ranges of its signed URL and unpacked as the ranges arrive, or saved as it is when it is not
+//! a zip or `skip-decompress` is on. Its SHA-256 is checked against the listed digest as
 //! `digest-mismatch` says.
 
 use std::collections::HashMap;
