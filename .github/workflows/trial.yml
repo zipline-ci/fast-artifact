@@ -36,8 +36,8 @@ jobs:
             tree=$PWD; [ $side != old ] || tree=$RUNNER_TEMP/main
             git -C "$tree" log -1 --format="$side %h %s"
             [ $side != vary ] || bash .github/trial/trace.sh "$tree"
-            (cd "$tree" && CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release -q -p fast-artifact)
-            cp "$RUNNER_TEMP/target/release/fast-artifact" "$RUNNER_TEMP/bin/$side"
+            (cd "$tree" && CARGO_TARGET_DIR="$RUNNER_TEMP/target-$side" cargo build --locked --release -q -p fast-artifact)
+            cp "$RUNNER_TEMP/target-$side/release/fast-artifact" "$RUNNER_TEMP/bin/$side"
           done
           sha256sum "$RUNNER_TEMP"/bin/*
       - uses: ./.github/trial
