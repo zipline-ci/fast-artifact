@@ -269,7 +269,8 @@ fn a_first_range_read_that_never_answers_is_read_again_once_silent() {
     assert!(!ran.failed, "{:#?}", ran.lines);
     assert!(took >= SILENCE && took < STALL_CASE_LIMIT, "{took:?}");
     assert_eq!(tree(&job.workspace.join("out")), expected(&[("logs.txt", b"logs")]));
-    assert_eq!(job.fake.inner().ranges.iter().filter(|range| **range == (0, 0)).count(), 2, "the bytes=0-0 read, again");
+    let whole = (0, size(&job, 1) - 1);
+    assert_eq!(job.fake.inner().ranges, [whole, whole], "all of it is asked for at once, again");
 }
 
 #[test]
@@ -288,6 +289,47 @@ fn a_download_whose_every_request_stalls_fails_with_a_line_and_does_not_hang() {
             && last.contains("timeout"),
         "{last}"
     );
+}
+
+#[test]
+fn a_far_store_is_read_on_more_connections_than_a_near_one() {
+    let opened = |round_trip_ms| {
+        let job = Job::new("distance");
+        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        job.fake.add_artifact("raw", data.clone(), "text/plain");
+        // Opening a connection takes two round trips, and each read one.
+        job.fake.set(|state| {
+            state.network.connect = std::time::Duration::from_millis(2 * round_trip_ms);
+            state.range_delay = std::time::Duration::from_millis(round_trip_ms);
+        });
+        let ran = job.run(download::run, &job.env(&[("name", "raw"), ("path", "out")]));
+        assert!(!ran.failed, "{:#?}", ran.lines);
+        assert!(ran.has(&format!("SHA256 digest of downloaded artifact is {}", sha256_hex(&data))));
+        job.fake.inner().connections - 1
+    };
+    assert_eq!(opened(0), 2, "one per 8 MiB");
+    assert_eq!(opened(100), 6, "one per 1.6 MiB");
+}
+
+#[test]
+fn small_artifacts_fetched_together_are_judged_five_at_a_time_as_stock_awaits_them() {
+    let job = Job::new("judged");
+    for index in 0..7 {
+        place(&job, &format!("logs-{index}"));
+    }
+    // The newest is listed first: `logs-6` is in the first five, `logs-1` in the second.
+    job.fake.set(|state| {
+        state.artifacts[6].digest = format!("sha256:{}", "0".repeat(64));
+        state.unsigned.insert("logs-1".to_owned());
+    });
+    let ran = job.run(download::run, &job.env(&[("pattern", "logs-*"), ("path", "out"), ("digest-mismatch", "warn")]));
+    assert!(ran.failed);
+    assert!(
+        ran.has("::warning::Artifact 'logs-6' digest validation failed. Please verify the integrity of the artifact."),
+        "{:#?}",
+        ran.lines
+    );
+    assert_eq!(tree(&job.workspace.join("out")).len(), 7 + 6, "every directory, and every file but the failed one's");
 }
 
 /// The stock text of a name the run does not hold, as the error line starts.

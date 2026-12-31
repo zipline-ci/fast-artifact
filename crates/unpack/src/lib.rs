@@ -24,6 +24,7 @@ mod run;
 
 pub use names::Refusal;
 pub use raw::{is_zip, raw_name, save};
+pub use zipfmt::read::TAIL_LEN;
 
 /// A zip's bytes, read by range.
 pub trait Ranges: Sync {
@@ -256,7 +257,7 @@ pub fn unpack<R: Ranges + ?Sized>(source: &R, dest: &Path, options: Options) -> 
         // The stock download unpacks an empty body into nothing, without an error.
         return Ok(Unpacked { digest: run::digest_of(&[]), files: 0, dirs: 0, bytes: 0 });
     }
-    let first = len.min(options.span_bytes.max(read::TAIL_LEN) as u64);
+    let first = len.min(TAIL_LEN as u64);
     let mut tail = Tail { start: len - first, bytes: fetch(source, len - first, first as usize)? };
     let mut end = read::end_record(&tail.bytes, len)?;
     if let Some(at) = end.zip64 {

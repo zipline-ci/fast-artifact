@@ -608,20 +608,23 @@ fn progress_hears_every_block_once_with_a_growing_count() {
 }
 
 #[test]
-fn the_head_gives_the_content_type_and_file_name_also_of_an_empty_blob() {
+fn the_head_gives_the_content_type_file_name_and_the_bytes_asked_for_also_of_an_empty_blob() {
     let fake = Fake::start();
     fake.add_artifact("report.txt", b"hello".to_vec(), "text/plain");
     fake.add_artifact("empty.txt", Vec::new(), "text/plain");
     fake.add_artifact("bundle", b"PK".to_vec(), "application/zip");
-    let head = |name: &str| Blob::new(fake.url(name, 0), no_resign(), &blob_options()).head(1).unwrap().clone();
-    let report = head("report.txt");
-    assert_eq!(report.size, 5);
+    let head = |name: &str, offset| Blob::new(fake.url(name, 0), no_resign(), &blob_options()).head(offset, 3).unwrap().clone();
+    let report = head("report.txt", 1);
+    assert_eq!((report.size, report.offset, report.bytes.as_slice()), (5, 1, &b"ell"[..]));
     assert_eq!(report.content_type.as_deref(), Some("text/plain"));
     assert_eq!(report.content_disposition.as_deref(), Some("attachment; filename=\"report.txt\"; filename*=UTF-8''report.txt"));
-    let empty = head("empty.txt");
+    let empty = head("empty.txt", 0);
     assert_eq!((empty.size, empty.content_type.as_deref()), (0, Some("text/plain")));
-    let bundle = head("bundle");
+    let bundle = head("bundle", 1);
     assert_eq!((bundle.content_type.as_deref(), bundle.content_disposition), (Some("application/zip"), None));
+    assert_eq!(bundle.bytes, b"K", "no more than there is");
+    let past = head("bundle", 9);
+    assert_eq!((past.size, past.bytes.len(), past.content_type), (2, 0, bundle.content_type), "a blob shorter than believed");
 }
 
 fn rest(fake: &Fake, lines: &Arc<std::sync::Mutex<Vec<(Level, String)>>>) -> Rest {

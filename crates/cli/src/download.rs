@@ -315,9 +315,11 @@ impl Fetcher<'_> {
             user_agent: self.user_agent.clone(),
         };
         let blob = Blob::new(url, resign, &options);
-        // An artifact of one span is asked for whole at once, a larger one for a byte that tells
-        // how far the store is.
-        let head = blob.head(if listed <= unpack::Options::default().span_bytes as u64 { listed } else { 1 })?;
+        // The first request brings a small artifact whole and a larger zip's end, which is read
+        // before the rest, and tells how far the store is.
+        let whole = listed <= unpack::Options::default().span_bytes as u64;
+        let first = if whole { listed } else { unpack::TAIL_LEN as u64 };
+        let head = blob.head(listed - first, first)?;
         let ranges = BlobRanges { blob: &blob, head };
         let options = reading(head.size, head.round_trip, share);
         if !self.saves_raw_payloads {
@@ -384,8 +386,8 @@ impl unpack::Ranges for BlobRanges<'_> {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let first = usize::try_from(offset).ok().and_then(|at| self.head.first.get(at..at + len));
-        match first {
+        let at = offset.checked_sub(self.head.offset).and_then(|at| usize::try_from(at).ok());
+        match at.and_then(|at| self.head.bytes.get(at..at + len)) {
             Some(bytes) => Ok(bytes.to_vec()),
             None => self.blob.read_range(offset, len),
         }
@@ -404,9 +406,9 @@ mod tests {
             sizes.map(|size| reading(size, Duration::from_millis(millis), share)).map(|read| (read.connections, read.span_bytes >> 18))
         };
         assert_eq!(picked(1, 32), [1, 1, 1, 2, 6, 13, 32, 32].map(|connections| (connections, 16)));
-        assert_eq!(picked(100, 32), [(1, 4), (1, 4), (5, 4), (6, 4), (27, 4), (32, 6), (32, 16), (32, 16)]);
+        assert_eq!(picked(100, 32), [(1, 4), (1, 4), (6, 4), (6, 4), (27, 4), (32, 6), (32, 16), (32, 16)]);
         // Beside others an artifact keeps to its share, but reads on no fewer than it would near.
-        assert_eq!(picked(100, 8).map(|read| read.0), [1, 1, 5, 6, 8, 13, 32, 32]);
+        assert_eq!(picked(100, 8).map(|read| read.0), [1, 1, 6, 6, 8, 13, 32, 32]);
     }
 
     #[test]
