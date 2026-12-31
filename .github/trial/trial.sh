@@ -34,9 +34,9 @@ measure() {
     local order="old new"; ((r % 2)) || order="new old"
     for side in $order; do
       rm -rf "$out"
-      local a b; a=$(date +%s%N)
+      local a b; a=$(date +%s%N); echo $((a / 1000000)) > "$log/$label-$r-$side.begin"
       if ! down $side "$label-$r-$side" "$@"; then echo "$label $side FAILED"; tail -3 "$log/$label-$r-$side.txt"; exit 1; fi
-      b=$(date +%s%N)
+      b=$(date +%s%N); echo $((b / 1000000)) > "$log/$label-$r-$side.end"
       case $label in
         many90 | tiny) for d in "$out"/*/; do cmp -s <(cd "$d" && cat *) <(cd "$in/$(basename "$d")" && cat *) || { echo "$label differs"; exit 1; }; done ;;
         *) diff -rq "$in/$label" "$out" ;;
@@ -54,7 +54,7 @@ done
 curl -sv -o /dev/null "https://$host/" 2>&1 | grep -E 'SSL connection|TLSv1\.[23] \(OUT\), TLS h' | head -3 || true
 measure kb10 "$rounds" INPUT_NAME=kb10
 measure mb2 "$rounds" INPUT_NAME=mb2
-measure mb157 "$rounds" INPUT_NAME=mb157
+measure mb157 6 INPUT_NAME=mb157
 measure tiny 5 'INPUT_PATTERN=tiny-*'
 measure many90 5 'INPUT_PATTERN=many90-*'
 # the most connections to the store at once, sampled outside the timed rounds
@@ -65,13 +65,14 @@ for label in mb44 mb157 'tiny' many90; do
     down $side "count-$label-$side" "$want" & pid=$!
     most=0
     while kill -0 $pid 2> /dev/null; do
-      now=$(ss -tnpH state established dport = :443 2> /dev/null | awk -v p="\"$side\"" 'index($0, p) { n[$4]++ } END { for (k in n) if (n[k] > m) m = n[k]; print m + 0 }')
+      now=$(ss -tnpH state established dport = :443 2> /dev/null | awk -v p="\"$side\"" 'index($0, p) { n++ } END { print n + 0 }')
       ((now <= most)) || most=$now
     done
     wait $pid
     echo "connections $label $side $most" | tee -a "$log/times.txt"
   done
 done
+for label in mb44 kb10 mb2 mb157; do bash "$(dirname "$0")/phases.sh" $label; done
 echo "--- mean, min, max (ms)"
 awk '$1 != "connections" { k = $1 " " $2; s[k] += $4; n[k]++; if (!(k in lo) || $4 < lo[k]) lo[k] = $4; if ($4 > hi[k]) hi[k] = $4 }
   END { for (k in s) printf "%s n=%d mean=%.0f min=%d max=%d\n", k, n[k], s[k] / n[k], lo[k], hi[k] }' "$log/times.txt" | sort

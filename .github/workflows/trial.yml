@@ -35,8 +35,7 @@ jobs:
           for side in old new; do
             tree=$PWD; [ $side = new ] || tree=$RUNNER_TEMP/main
             git -C "$tree" log -1 --format="$side %h %s"
-            patch=$PWD/.github/trial/trace-$side.patch
-            [ ! -f "$patch" ] || git -C "$tree" apply "$patch"
+            bash .github/trial/trace.sh "$tree"
             (cd "$tree" && CARGO_TARGET_DIR="$RUNNER_TEMP/target" cargo build --locked --release -q -p fast-artifact)
             cp "$RUNNER_TEMP/target/release/fast-artifact" "$RUNNER_TEMP/bin/$side"
           done
