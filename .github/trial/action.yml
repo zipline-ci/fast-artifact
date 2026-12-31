@@ -1,5 +1,0 @@
-name: trial
-description: Runs trial.sh with the artifact service's token, which a run step does not get
-runs:
-  using: node24
-  main: index.js
