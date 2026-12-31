@@ -23,10 +23,10 @@ files "$in/mb157" 157 1000000
 files "$in/mb2" 35 50000
 files "$in/mb20" 500 40000
 files "$in/kb10" 1 10000
-for n in 1 2 3 4 5; do files "$in/many90-$n" 9 10000000; done
+for n in 1 2 3 4 5; do files "$in/many300-$n" 30 10000000; done
 for ((n = 0; n < 45; n++)); do files "$in/tiny-$n" 1 400; done
 t=$(date +%s.%N)
-for name in mb44 mb20 mb157 mb2 kb10 many90-1 many90-2 many90-3 many90-4 many90-5; do up $name "$in/$name"; done
+for name in mb44 mb20 mb157 mb2 kb10 many300-1 many300-2 many300-3 many300-4 many300-5; do up $name "$in/$name"; done
 export -f up; export bin log
 seq 0 44 | xargs -P 6 -I{} bash -c 'up tiny-{} "'"$in"'/tiny-{}"'
 echo "uploads $(echo "$(date +%s.%N) - $t" | bc) s"
@@ -42,35 +42,18 @@ measure() {
       if ! down $side "$label-$r-$side" "$@"; then echo "$label $side FAILED"; tail -3 "$log/$label-$r-$side.txt"; exit 1; fi
       b=$(date +%s%N); echo $((b / 1000000)) > "$log/$label-$r-$side.end"
       case $label in
-        many90 | tiny) for d in "$out"/*/; do cmp -s <(cd "$d" && cat *) <(cd "$in/$(basename "$d")" && cat *) || { echo "$label differs"; exit 1; }; done ;;
+        many300 | tiny) for d in "$out"/*/; do cmp -s <(cd "$d" && cat *) <(cd "$in/$(basename "$d")" && cat *) || { echo "$label differs"; exit 1; }; done ;;
         *) diff -rq "$in/$label" "$out" ;;
       esac
       echo "$label $side $r $(((b - a) / 1000000))" | tee -a "$log/times.txt"
     done
   done
 }
-measure mb44 "$rounds" INPUT_NAME=mb44
-host=$(sed -n 's|.*blob download url: https://\([^/]*\)/.*|\1|p' "$log/mb44-1-old.txt" | head -1)
-echo "store $host"
-for i in 1 2 3; do
-  curl -s -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} first byte %{time_starttransfer} from %{remote_ip}\n' "https://$host/"
-done
-curl -sv -o /dev/null "https://$host/" 2>&1 | grep -E 'SSL connection|TLSv1\.[23] \(OUT\), TLS h' | head -3 || true
-measure kb10 "$rounds" INPUT_NAME=kb10
-measure mb2 "$rounds" INPUT_NAME=mb2
-measure mb20 "$rounds" INPUT_NAME=mb20
-measure mb157 "$rounds" INPUT_NAME=mb157
-measure tiny 5 'INPUT_PATTERN=tiny-*'
-# strict: never more than 32 connections for all five together
 arm[strict]="FA_CONNECTIONS=6"
 sides=(old new strict)
-measure many90 "$rounds" 'INPUT_PATTERN=many90-*'
-arm[vary]=""
-sides=(vary)
-for label in mb44 mb157; do measure $label 3 INPUT_NAME=$label; done
-sides=(old new)
+measure many300 6 'INPUT_PATTERN=many300-*'
 # the most connections to the store at once, sampled outside the timed rounds
-for label in mb44 mb157 tiny many90; do
+for label in many300; do
   for side in old new; do
     case $label in mb44 | mb157) want=INPUT_NAME=$label ;; *) want="INPUT_PATTERN=$label-*" ;; esac
     rm -rf "$out"
