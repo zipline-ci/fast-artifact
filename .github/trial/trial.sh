@@ -21,14 +21,17 @@ files() { mkdir -p "$1"; for ((i = 0; i < $2; i++)); do head -c "$3" /dev/urando
 files "$in/mb44" 1100 40000
 files "$in/mb157" 157 1000000
 files "$in/mb2" 35 50000
+files "$in/mb20" 500 40000
 files "$in/kb10" 1 10000
 for n in 1 2 3 4 5; do files "$in/many90-$n" 9 10000000; done
 for ((n = 0; n < 45; n++)); do files "$in/tiny-$n" 1 400; done
 t=$(date +%s.%N)
-for name in mb44 mb157 mb2 kb10 many90-1 many90-2 many90-3 many90-4 many90-5; do up $name "$in/$name"; done
+for name in mb44 mb20 mb157 mb2 kb10 many90-1 many90-2 many90-3 many90-4 many90-5; do up $name "$in/$name"; done
 export -f up; export bin log
 seq 0 44 | xargs -P 6 -I{} bash -c 'up tiny-{} "'"$in"'/tiny-{}"'
 echo "uploads $(echo "$(date +%s.%N) - $t" | bc) s"
+# what this machine's TCP sent again or waited for
+counters() { nstat -asz TcpRetransSegs TcpExtTCPSynRetrans TcpExtTCPTimeouts TcpExtTCPOFOQueue 2> /dev/null | awk 'NR > 1 { print $1, $2 }'; }
 sides=(old new)
 # measure <label> <source dir or empty> <input...>
 measure() {
@@ -38,8 +41,10 @@ measure() {
       local side=${sides[(k + r) % ${#sides[@]}]}
       rm -rf "$out"
       local a b; a=$(date +%s%N); echo $((a / 1000000)) > "$log/$label-$r-$side.begin"
+      local net; net=$(counters)
       if ! down $side "$label-$r-$side" "$@"; then echo "$label $side FAILED"; tail -3 "$log/$label-$r-$side.txt"; exit 1; fi
       b=$(date +%s%N); echo $((b / 1000000)) > "$log/$label-$r-$side.end"
+      paste -d' ' <(echo "$net") <(counters) | awk -v k="$label $side $r" '$4 > $2 { s = s " " $1 "+" $4 - $2 } END { print k s }' >> "$log/net.txt"
       case $label in
         many90 | tiny) for d in "$out"/*/; do cmp -s <(cd "$d" && cat *) <(cd "$in/$(basename "$d")" && cat *) || { echo "$label differs"; exit 1; }; done ;;
         *) diff -rq "$in/$label" "$out" ;;
@@ -48,26 +53,18 @@ measure() {
     done
   done
 }
-arm[a]="FA_SPAN_KIB=1843"
 arm[b]="FA_CONNECTIONS=32"
-arm[c]="FA_CONNECTIONS=32 FA_SPAN_KIB=1536"
-sides=(old new a b c)
-measure mb44 "$rounds" INPUT_NAME=mb44
+sides=(old new b)
+measure mb44 20 INPUT_NAME=mb44
+arm[c]="FA_CONNECTIONS=20"
+sides=(old new c)
+measure mb20 12 INPUT_NAME=mb20
 host=$(sed -n 's|.*blob download url: https://\([^/]*\)/.*|\1|p' "$log/mb44-1-old.txt" | head -1)
 echo "store $host"
 for i in 1 2 3; do
   curl -s -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} first byte %{time_starttransfer} from %{remote_ip}\n' "https://$host/"
 done
 curl -sv -o /dev/null "https://$host/" 2>&1 | grep -E 'SSL connection|TLSv1\.[23] \(OUT\), TLS h' | head -3 || true
-sides=(old new)
-measure kb10 5 INPUT_NAME=kb10
-measure mb2 5 INPUT_NAME=mb2
-arm[d]="FA_SPAN_KIB=3072"
-arm[e]="FA_SPAN_KIB=5120"
-sides=(old new d e)
-measure mb157 8 INPUT_NAME=mb157
-sides=(old new)
-measure many90 10 'INPUT_PATTERN=many90-*'
 # the most connections to the store at once, sampled outside the timed rounds
 for label in mb44; do
   for side in old new; do
@@ -83,8 +80,9 @@ for label in mb44; do
     echo "connections $label $side $most" | tee -a "$log/times.txt"
   done
 done
-for label in mb44 kb10 mb2 mb157; do bash "$(dirname "$0")/phases.sh" $label; done
+for label in mb44 mb20; do bash "$(dirname "$0")/phases.sh" $label; done
 echo "--- mean, min, max (ms)"
 awk '$1 != "connections" { k = $1 " " $2; s[k] += $4; n[k]++; if (!(k in lo) || $4 < lo[k]) lo[k] = $4; if ($4 > hi[k]) hi[k] = $4 }
   END { for (k in s) printf "%s n=%d mean=%.0f min=%d max=%d\n", k, n[k], s[k] / n[k], lo[k], hi[k] }' "$log/times.txt" | sort
+sort -k2,2 -s "$log/net.txt"
 grep -hoE 'HTTP (429|503|500)' "$log"/*.trace | sort | uniq -c || true
