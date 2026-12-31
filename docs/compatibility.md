@@ -204,8 +204,8 @@ The rest:
   and `artifact-digest` is the digest of the bytes stored either way.
 - Upload connections, the race of a block that runs long, download ranges, races and retries:
   they change how long a step takes, not what it stores or writes to disk.
-- Five downloads at a time: after a failed artifact the others are still downloaded and the
-  step fails, as the stock action does.
+- Five downloads at a time, or fifteen small ones: after a failed artifact the others are still
+  downloaded and the step fails, as the stock action does.
 - The wording of a failed download: the step fails either way.
 - A raw payload named empty, `.` or `..`: the step fails either way.
 - An invalid `ACTIONS_ARTIFACT_MAX_ARTIFACT_COUNT`: the step fails either way, on releases
@@ -320,14 +320,17 @@ Download:
   Azure storage SDK's rules. Before 3 blocks have finished no request runs long by them, and the
   silence of its answer is what races a first block.
 - Download reads each artifact on parallel ranges, one connection per 8 MiB of it from 1 to 32,
-  and unpacks it as the ranges arrive. A range that runs long is raced by another request, a
-  failed or silent range is tried again on a new connection, and an expired URL is signed
-  anew; the first range read, of one byte, is freed by the 30 seconds of silence alone. The
-  stock download reads one stream, gives up on 30 seconds of silence, and starts the whole
-  artifact again up to five times.
-- Download fetches five artifacts at a time and, after one fails, still fetches the rest, then
-  fails with the first failed group's error. The stock action starts every artifact's download
-  at once and waits for them five at a time; it fails on the first failure it waits on, and
+  and unpacks it as the ranges arrive. When the store is far, a connection carries as much less,
+  down to 1 MiB, and there are more of them, up to 32 for all the artifacts fetched at once. A
+  range that runs long is raced by another request, a failed or silent range is tried again on
+  a new connection, and an expired URL is signed anew; the first range read, all of an artifact
+  of up to 4 MiB or the last 64 KiB of a larger one, is freed by the 30 seconds of silence
+  alone. The stock download reads one stream, gives up on 30 seconds of silence, and starts the
+  whole artifact again up to five times.
+- Download fetches five artifacts at a time, or fifteen when each is under 1 MiB, and, after one
+  fails, still fetches the rest, then fails with the first failed group's error. The stock
+  action starts every artifact's download at once and waits for them five at a time; it fails
+  on the first failure it waits on, and
   when an artifact in a later group fails too, its Node ends on that unhandled failure, so
   downloads still running then stop and fewer files are left than fast-artifact leaves.
 - A download from this run signs each artifact's URL for the artifact as its listing gave it,
