@@ -12,7 +12,7 @@ up() { # name path
 declare -A arm=([old]="" [new]="")
 down() { # side output-name input...
   local side=$1 to=$2; shift 2
-  local program=new; [ $side != old ] || program=old
+  local program=vary; [ $side != old ] && [ $side != new ] || program=$side
   env ${arm[$side]} INPUT_MERGE-MULTIPLE=false INPUT_SKIP-DECOMPRESS=false INPUT_DIGEST-MISMATCH=error "INPUT_PATH=$out" "$@" \
     "$bin/$program" download > "$log/$to.txt" 2> "$log/$to.trace"
 }
@@ -30,8 +30,6 @@ for name in mb44 mb20 mb157 mb2 kb10 many90-1 many90-2 many90-3 many90-4 many90-
 export -f up; export bin log
 seq 0 44 | xargs -P 6 -I{} bash -c 'up tiny-{} "'"$in"'/tiny-{}"'
 echo "uploads $(echo "$(date +%s.%N) - $t" | bc) s"
-# what this machine's TCP sent again or waited for
-counters() { nstat -asz TcpRetransSegs TcpExtTCPSynRetrans TcpExtTCPTimeouts TcpExtTCPOFOQueue 2> /dev/null | awk 'NR > 1 { print $1, $2 }'; }
 sides=(old new)
 # measure <label> <source dir or empty> <input...>
 measure() {
@@ -41,10 +39,8 @@ measure() {
       local side=${sides[(k + r) % ${#sides[@]}]}
       rm -rf "$out"
       local a b; a=$(date +%s%N); echo $((a / 1000000)) > "$log/$label-$r-$side.begin"
-      local net; net=$(counters)
       if ! down $side "$label-$r-$side" "$@"; then echo "$label $side FAILED"; tail -3 "$log/$label-$r-$side.txt"; exit 1; fi
       b=$(date +%s%N); echo $((b / 1000000)) > "$log/$label-$r-$side.end"
-      paste -d' ' <(echo "$net") <(counters) | awk -v k="$label $side $r" '$4 > $2 { s = s " " $1 "+" $4 - $2 } END { print k s }' >> "$log/net.txt"
       case $label in
         many90 | tiny) for d in "$out"/*/; do cmp -s <(cd "$d" && cat *) <(cd "$in/$(basename "$d")" && cat *) || { echo "$label differs"; exit 1; }; done ;;
         *) diff -rq "$in/$label" "$out" ;;
@@ -53,20 +49,28 @@ measure() {
     done
   done
 }
-arm[b]="FA_CONNECTIONS=32"
-sides=(old new b)
-measure mb44 20 INPUT_NAME=mb44
-arm[c]="FA_CONNECTIONS=20"
-sides=(old new c)
-measure mb20 12 INPUT_NAME=mb20
+measure mb44 "$rounds" INPUT_NAME=mb44
 host=$(sed -n 's|.*blob download url: https://\([^/]*\)/.*|\1|p' "$log/mb44-1-old.txt" | head -1)
 echo "store $host"
 for i in 1 2 3; do
   curl -s -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} first byte %{time_starttransfer} from %{remote_ip}\n' "https://$host/"
 done
 curl -sv -o /dev/null "https://$host/" 2>&1 | grep -E 'SSL connection|TLSv1\.[23] \(OUT\), TLS h' | head -3 || true
+measure kb10 "$rounds" INPUT_NAME=kb10
+measure mb2 "$rounds" INPUT_NAME=mb2
+measure mb20 "$rounds" INPUT_NAME=mb20
+measure mb157 "$rounds" INPUT_NAME=mb157
+measure tiny 5 'INPUT_PATTERN=tiny-*'
+# strict: never more than 32 connections for all five together
+arm[strict]="FA_CONNECTIONS=6"
+sides=(old new strict)
+measure many90 "$rounds" 'INPUT_PATTERN=many90-*'
+arm[vary]=""
+sides=(vary)
+for label in mb44 mb157; do measure $label 3 INPUT_NAME=$label; done
+sides=(old new)
 # the most connections to the store at once, sampled outside the timed rounds
-for label in mb44; do
+for label in mb44 mb157 tiny many90; do
   for side in old new; do
     case $label in mb44 | mb157) want=INPUT_NAME=$label ;; *) want="INPUT_PATTERN=$label-*" ;; esac
     rm -rf "$out"
@@ -80,9 +84,7 @@ for label in mb44; do
     echo "connections $label $side $most" | tee -a "$log/times.txt"
   done
 done
-for label in mb44 mb20; do bash "$(dirname "$0")/phases.sh" $label; done
 echo "--- mean, min, max (ms)"
 awk '$1 != "connections" { k = $1 " " $2; s[k] += $4; n[k]++; if (!(k in lo) || $4 < lo[k]) lo[k] = $4; if ($4 > hi[k]) hi[k] = $4 }
   END { for (k in s) printf "%s n=%d mean=%.0f min=%d max=%d\n", k, n[k], s[k] / n[k], lo[k], hi[k] }' "$log/times.txt" | sort
-sort -k2,2 -s "$log/net.txt"
-grep -hoE 'HTTP (429|503|500)' "$log"/*.trace | sort | uniq -c || true
+echo "refused answers in the traced downloads: $(cat "$log"/*.trace | grep -cE 'trace [0-9]+ HTTP' || true) of $(cat "$log"/*.trace | grep -c ' start ' || true) ranges"
