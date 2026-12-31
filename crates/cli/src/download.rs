@@ -77,8 +77,8 @@ pub fn uncovered(cx: &Context) -> Option<String> {
 fn reading(size: u64, round_trip: Duration, share: u64) -> unpack::Options {
     let near = unpack::Options::default();
     let least = size.div_ceil(BYTES_A_CONNECTION).clamp(1, MOST_CONNECTIONS);
-    let times = u64::try_from(round_trip.as_millis() / NEAR.as_millis()).unwrap_or(u64::MAX).clamp(1, 8);
-    let worth = BYTES_A_CONNECTION / times;
+    let worth = u128::from(BYTES_A_CONNECTION) * NEAR.as_millis() / round_trip.max(NEAR).as_millis();
+    let worth = u64::try_from(worth).unwrap_or(BYTES_A_CONNECTION).max(1 << 20);
     let connections = size.div_ceil(worth).min(share).max(least);
     let span_bytes = (size / connections).max(worth) / 2;
     unpack::Options {
@@ -407,6 +407,9 @@ mod tests {
         };
         assert_eq!(picked(1, 32), [1, 1, 1, 2, 6, 13, 32, 32].map(|connections| (connections, 16)));
         assert_eq!(picked(100, 32), [(1, 4), (1, 4), (6, 4), (6, 4), (27, 4), (32, 6), (32, 16), (32, 16)]);
+        assert_eq!(picked(20, 32), picked(1, 32));
+        assert_eq!(picked(30, 32).map(|read| read.0), [1, 1, 2, 2, 8, 19, 32, 32]);
+        assert_eq!(picked(10_000, 32)[2], (8, 4), "never under 1 MiB a connection");
         // Beside others an artifact keeps to its share, but reads on no fewer than it would near.
         assert_eq!(picked(100, 8).map(|read| read.0), [1, 1, 6, 6, 8, 13, 32, 32]);
     }
