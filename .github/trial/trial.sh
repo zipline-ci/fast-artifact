@@ -9,10 +9,12 @@ up() { # name path
     INPUT_INCLUDE-HIDDEN-FILES=false INPUT_ARCHIVE=true INPUT_RETENTION-DAYS=1 "$bin/old" upload > "$log/up-$1.txt" 2>&1 ||
     { tail -5 "$log/up-$1.txt"; exit 1; }
 }
+declare -A arm=([old]="" [new]="")
 down() { # side output-name input...
   local side=$1 to=$2; shift 2
-  env INPUT_MERGE-MULTIPLE=false INPUT_SKIP-DECOMPRESS=false INPUT_DIGEST-MISMATCH=error "INPUT_PATH=$out" "$@" \
-    "$bin/$side" download > "$log/$to.txt" 2> "$log/$to.trace"
+  local program=new; [ $side != old ] || program=old
+  env ${arm[$side]} INPUT_MERGE-MULTIPLE=false INPUT_SKIP-DECOMPRESS=false INPUT_DIGEST-MISMATCH=error "INPUT_PATH=$out" "$@" \
+    "$bin/$program" download > "$log/$to.txt" 2> "$log/$to.trace"
 }
 # files <dir> <count> <bytes each>: files that do not compress
 files() { mkdir -p "$1"; for ((i = 0; i < $2; i++)); do head -c "$3" /dev/urandom > "$1/$i.bin"; done; }
@@ -27,12 +29,13 @@ for name in mb44 mb157 mb2 kb10 many90-1 many90-2 many90-3 many90-4 many90-5; do
 export -f up; export bin log
 seq 0 44 | xargs -P 6 -I{} bash -c 'up tiny-{} "'"$in"'/tiny-{}"'
 echo "uploads $(echo "$(date +%s.%N) - $t" | bc) s"
+sides=(old new)
 # measure <label> <source dir or empty> <input...>
 measure() {
   local label=$1 count=$2; shift 2
   for ((r = 1; r <= count; r++)); do
-    local order="old new"; ((r % 2)) || order="new old"
-    for side in $order; do
+    for ((k = 0; k < ${#sides[@]}; k++)); do
+      local side=${sides[(k + r) % ${#sides[@]}]}
       rm -rf "$out"
       local a b; a=$(date +%s%N); echo $((a / 1000000)) > "$log/$label-$r-$side.begin"
       if ! down $side "$label-$r-$side" "$@"; then echo "$label $side FAILED"; tail -3 "$log/$label-$r-$side.txt"; exit 1; fi
@@ -45,6 +48,10 @@ measure() {
     done
   done
 }
+arm[a]="FA_SPAN_KIB=1843"
+arm[b]="FA_CONNECTIONS=32"
+arm[c]="FA_CONNECTIONS=32 FA_SPAN_KIB=1536"
+sides=(old new a b c)
 measure mb44 "$rounds" INPUT_NAME=mb44
 host=$(sed -n 's|.*blob download url: https://\([^/]*\)/.*|\1|p' "$log/mb44-1-old.txt" | head -1)
 echo "store $host"
@@ -52,13 +59,17 @@ for i in 1 2 3; do
   curl -s -o /dev/null -w 'dns %{time_namelookup} connect %{time_connect} tls %{time_appconnect} first byte %{time_starttransfer} from %{remote_ip}\n' "https://$host/"
 done
 curl -sv -o /dev/null "https://$host/" 2>&1 | grep -E 'SSL connection|TLSv1\.[23] \(OUT\), TLS h' | head -3 || true
-measure kb10 "$rounds" INPUT_NAME=kb10
-measure mb2 "$rounds" INPUT_NAME=mb2
-measure mb157 6 INPUT_NAME=mb157
-measure tiny 5 'INPUT_PATTERN=tiny-*'
-measure many90 5 'INPUT_PATTERN=many90-*'
+sides=(old new)
+measure kb10 5 INPUT_NAME=kb10
+measure mb2 5 INPUT_NAME=mb2
+arm[d]="FA_SPAN_KIB=3072"
+arm[e]="FA_SPAN_KIB=5120"
+sides=(old new d e)
+measure mb157 8 INPUT_NAME=mb157
+sides=(old new)
+measure many90 10 'INPUT_PATTERN=many90-*'
 # the most connections to the store at once, sampled outside the timed rounds
-for label in mb44 mb157 'tiny' many90; do
+for label in mb44; do
   for side in old new; do
     case $label in mb44 | mb157) want=INPUT_NAME=$label ;; *) want="INPUT_PATTERN=$label-*" ;; esac
     rm -rf "$out"
