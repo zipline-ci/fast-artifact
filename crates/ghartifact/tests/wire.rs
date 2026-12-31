@@ -613,7 +613,7 @@ fn the_head_gives_the_content_type_and_file_name_also_of_an_empty_blob() {
     fake.add_artifact("report.txt", b"hello".to_vec(), "text/plain");
     fake.add_artifact("empty.txt", Vec::new(), "text/plain");
     fake.add_artifact("bundle", b"PK".to_vec(), "application/zip");
-    let head = |name: &str| Blob::new(fake.url(name, 0), no_resign(), &blob_options()).head().unwrap().clone();
+    let head = |name: &str| Blob::new(fake.url(name, 0), no_resign(), &blob_options()).head(1).unwrap().clone();
     let report = head("report.txt");
     assert_eq!(report.size, 5);
     assert_eq!(report.content_type.as_deref(), Some("text/plain"));

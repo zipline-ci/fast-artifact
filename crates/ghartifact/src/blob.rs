@@ -75,7 +75,7 @@ pub struct Blob {
     head: OnceLock<Head>,
 }
 
-/// What blob storage says of a blob besides its bytes.
+/// What the first request for a blob brings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Head {
     /// Its size in bytes.
@@ -84,6 +84,11 @@ pub struct Head {
     pub content_type: Option<String>,
     /// Its `Content-Disposition`, if the answer has one.
     pub content_disposition: Option<String>,
+    /// Its first bytes, as many as were asked for if it has them.
+    pub first: Vec<u8>,
+    /// A round trip to the store: a third of the time to the answer, which takes one to connect,
+    /// one for TLS and one for the request.
+    pub round_trip: Duration,
 }
 
 impl std::fmt::Debug for Blob {
@@ -110,15 +115,16 @@ impl Blob {
 
     /// The blob's size in bytes, asked of the server once.
     pub fn size(&self) -> io::Result<u64> {
-        Ok(self.head()?.size)
+        Ok(self.head(1)?.size)
     }
 
-    /// The blob's size, content type and file name, asked of the server once.
-    pub fn head(&self) -> io::Result<&Head> {
+    /// The blob's size, content type, file name and `first` bytes, at least one, asked of the
+    /// server once.
+    pub fn head(&self, first: u64) -> io::Result<&Head> {
         if let Some(head) = self.head.get() {
             return Ok(head);
         }
-        let head = self.tried(|agent, url| probe(agent, url, true)).map_err(io::Error::other)?;
+        let head = self.tried(|agent, url| probe(agent, url, Some(first.max(1)))).map_err(io::Error::other)?;
         Ok(self.head.get_or_init(|| head))
     }
 
@@ -326,15 +332,17 @@ fn unanswered(action: &'static str, url: &str, source: ureq::Error) -> Miss {
     if again { Miss::Again(error) } else { Miss::Fatal(error) }
 }
 
-/// What a read of the blob says of it: its size, from a one-byte range's `Content-Range` or
-/// the whole body's `Content-Length` when the server sends it all, and its content type and file
-/// name. An empty blob refuses the range with `416`, which says nothing more, so it is then read
-/// whole.
-fn probe(agent: &Agent, url: &str, ranged: bool) -> Result<Head, Miss> {
+/// What a read of the blob's `first` bytes says of it: its size, from the range's
+/// `Content-Range` or the whole body's `Content-Length` when the server sends it all, and its
+/// content type and file name. An empty blob refuses the range with `416`, which says nothing
+/// more, so it is then read whole.
+fn probe(agent: &Agent, url: &str, first: Option<u64>) -> Result<Head, Miss> {
     const ACTION: &str = "reading the size of";
     let request = agent.get(url);
-    let request = if ranged { request.header("Range", "bytes=0-0") } else { request };
+    let request = if let Some(first) = first { request.header("Range", format!("bytes=0-{}", first - 1)) } else { request };
+    let start = Instant::now();
     let response = request.call().map_err(|e| unanswered(ACTION, url, e))?;
+    let round_trip = start.elapsed() / 3;
     let header = |name: &str| response.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
     let status = response.status().as_u16();
     let total = match status {
@@ -343,14 +351,20 @@ fn probe(agent: &Agent, url: &str, ranged: bool) -> Result<Head, Miss> {
         _ => return Err(refusal(ACTION, url, response)),
     };
     let (content_type, content_disposition) = (header("content-type"), header("content-disposition"));
-    // The one byte, or the error's short body, is read so the connection is reused.
-    let _ = io::copy(&mut response.into_body().into_reader().take(1 << 20), &mut io::sink());
-    if ranged && status == 416 && total == Some(0) {
-        return probe(agent, url, false);
+    // The first bytes, or the error's short body, are read to the end so the connection is reused.
+    let mut bytes = Vec::new();
+    let read = response.into_body().into_reader().take(first.unwrap_or(0).max(1 << 20)).read_to_end(&mut bytes);
+    if first.is_some() && status == 416 && total == Some(0) {
+        return probe(agent, url, None);
     }
-    let size =
-        total.ok_or_else(|| Miss::Fatal(Error::Answer { action: ACTION, url: scrub(url), problem: "the answer states no size".into() }))?;
-    Ok(Head { size, content_type, content_disposition })
+    let wrong = |problem: String| Error::Answer { action: ACTION, url: scrub(url), problem };
+    let size = total.ok_or_else(|| Miss::Fatal(wrong("the answer states no size".into())))?;
+    read.map_err(|source| Miss::Again(Error::Read { action: ACTION, url: scrub(url), source }))?;
+    let wanted = first.unwrap_or(0).min(size);
+    if (bytes.len() as u64) < wanted {
+        return Err(Miss::Again(wrong(format!("the answer ended after {} of {wanted} bytes", bytes.len()))));
+    }
+    Ok(Head { size, content_type, content_disposition, first: bytes, round_trip })
 }
 
 /// One request of `race`; stops reading once the race is over.

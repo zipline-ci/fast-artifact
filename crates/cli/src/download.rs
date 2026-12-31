@@ -6,9 +6,9 @@
 //! artifact service, or with a `github-token` from any run through the REST API. A service
 //! download signs each artifact's URL for it as listed, and one by `name` also finds an artifact
 //! finalized just before, which the listing may not hold yet. Artifacts are
-//! fetched five at a time, as the stock action awaits them, and all are fetched also after one
-//! fails, as the stock action's downloads go on; each is read on parallel ranges of
-//! its signed URL and unpacked as the ranges arrive, or saved as it is when it is not a zip or
+//! fetched five at a time, as the stock action awaits them, or fifteen small ones, and all are
+//! fetched also after one fails, as the stock action's downloads go on; each is read on parallel
+//! ranges of its signed URL and unpacked as the ranges arrive, or saved as it is when it is not a zip or
 //! `skip-decompress` is on. Its SHA-256 is checked against the listed digest as
 //! `digest-mismatch` says.
 
@@ -18,8 +18,9 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
-use ghartifact::{Blob, BlobOptions, Filter, Listing, Resign, Rest, RestConfig, Run, Service};
+use ghartifact::{Blob, BlobOptions, Filter, Head, Listing, Resign, Rest, RestConfig, Run, Service};
 use inputs::download::{self as stock, Artifact, DownloadInputs, Planned, Query};
 use inputs::js;
 
@@ -29,12 +30,23 @@ use crate::context::{self, Context, Lines, Tuning};
 /// Artifacts fetched at once, as the stock action awaits them.
 const PARALLEL_DOWNLOADS: usize = 5;
 
-/// Bytes a range connection is worth: a stream from blob storage gives 14 to 19 MB/s, so a
-/// connection, which costs about 100 ms to open, pays for itself on about this much.
+/// Artifacts fetched at once when each is under [`SMALL`]: three groups of
+/// [`PARALLEL_DOWNLOADS`].
+const SMALL_DOWNLOADS: usize = 3 * PARALLEL_DOWNLOADS;
+
+/// Bytes under which an artifact is small.
+const SMALL: u64 = 1 << 20;
+
+/// Bytes a range connection is worth where a round trip to blob storage takes [`NEAR`] or less:
+/// a stream gives 14 to 19 MB/s there, so a connection, which costs about 100 ms to open, pays
+/// for itself on about this much. A stream gives less the longer the round trip is.
 const BYTES_A_CONNECTION: u64 = 8 << 20;
 
-/// The most connections one artifact is read on: 32 ranges give 200 to 300 MB/s, a runner's
-/// link from blob storage.
+/// See [`BYTES_A_CONNECTION`].
+const NEAR: Duration = Duration::from_millis(20);
+
+/// The most connections one artifact is read on, and all fetched at once where distance adds
+/// some: 32 ranges give 200 to 300 MB/s, a runner's link from blob storage.
 const MOST_CONNECTIONS: u64 = 32;
 
 /// Runs the download; a failure is written as the stock action writes it.
@@ -58,9 +70,22 @@ pub fn uncovered(cx: &Context) -> Option<String> {
     DownloadInputs::read(cx.env, &cx.cwd, cx.behaviour).ok().and_then(|inputs| inputs.pattern_uncovered())
 }
 
-/// Range connections for an artifact of `size` bytes: one per 8 MiB, at least 1 and at most 32.
-pub fn connections_for(size: u64) -> usize {
-    usize::try_from(size.div_ceil(BYTES_A_CONNECTION).clamp(1, MOST_CONNECTIONS)).unwrap_or(1)
+/// How an artifact of `size` bytes is read where a round trip to blob storage takes `round_trip`:
+/// on one connection per 8 MiB, at least 1 and at most 32. Farther than [`NEAR`] a connection
+/// carries as much less, down to 1 MiB, and there are more of them while they stay within
+/// `share`; a span is then half of what a connection carries, at least 1 MiB.
+fn reading(size: u64, round_trip: Duration, share: u64) -> unpack::Options {
+    let near = unpack::Options::default();
+    let least = size.div_ceil(BYTES_A_CONNECTION).clamp(1, MOST_CONNECTIONS);
+    let times = u64::try_from(round_trip.as_millis() / NEAR.as_millis()).unwrap_or(u64::MAX).clamp(1, 8);
+    let worth = BYTES_A_CONNECTION / times;
+    let connections = size.div_ceil(worth).min(share).max(least);
+    let span_bytes = (size / connections).max(worth) / 2;
+    unpack::Options {
+        connections: usize::try_from(connections).unwrap_or(1),
+        span_bytes: usize::try_from(span_bytes).unwrap_or(near.span_bytes).clamp(1 << 20, near.span_bytes),
+        ..near
+    }
 }
 
 /// Where artifacts are listed and their download URLs signed.
@@ -159,24 +184,33 @@ fn download(cx: &Context) -> Result<(), Error> {
     // and the first failure fails the step once all are done; from the group that failed on, no
     // digest is checked, as the stock action checks none past its failure.
     let mut failure = None;
-    for chunk in plan.chunks(PARALLEL_DOWNLOADS) {
-        let outcomes: Vec<Result<bool, Error>> = thread::scope(|scope| {
-            let running: Vec<_> = chunk.iter().map(|planned| scope.spawn(|| fetcher.fetch(planned))).collect();
+    let mut left = &plan[..];
+    while !left.is_empty() {
+        let small = left.iter().take(SMALL_DOWNLOADS).all(|planned| planned.artifact.size < SMALL);
+        let (batch, rest) = left.split_at(left.len().min(if small { SMALL_DOWNLOADS } else { PARALLEL_DOWNLOADS }));
+        left = rest;
+        // Every artifact gets a connection, and the others in proportion to its size.
+        let (spare, bytes) = (MOST_CONNECTIONS - batch.len() as u64, batch.iter().map(|planned| planned.artifact.size).sum::<u64>());
+        let share = |planned: &Planned| 1 + spare * planned.artifact.size / bytes.max(1);
+        let mut outcomes: Vec<Result<bool, Error>> = thread::scope(|scope| {
+            let running: Vec<_> = batch.iter().map(|planned| scope.spawn(|| fetcher.fetch(planned, share(planned)))).collect();
             running.into_iter().map(|handle| handle.join().unwrap_or(Err(Error::Panicked))).collect()
         });
-        let outcomes = match outcomes.into_iter().collect::<Result<Vec<bool>, Error>>() {
-            Ok(outcomes) if failure.is_none() => outcomes,
-            Ok(_) => continue,
-            Err(error) => {
-                failure.get_or_insert(error);
-                continue;
-            }
-        };
-        for (planned, mismatch) in chunk.iter().zip(outcomes) {
-            if mismatch {
-                mismatched.push(planned.artifact.name.clone());
-                if let Some(line) = inputs.digest_mismatch.line(&planned.artifact.name) {
-                    cx.lines.emit(&line);
+        for chunk in batch.chunks(PARALLEL_DOWNLOADS) {
+            let outcomes = match outcomes.drain(..chunk.len()).collect::<Result<Vec<bool>, Error>>() {
+                Ok(outcomes) if failure.is_none() => outcomes,
+                Ok(_) => continue,
+                Err(error) => {
+                    failure.get_or_insert(error);
+                    continue;
+                }
+            };
+            for (planned, mismatch) in chunk.iter().zip(outcomes) {
+                if mismatch {
+                    mismatched.push(planned.artifact.name.clone());
+                    if let Some(line) = inputs.digest_mismatch.line(&planned.artifact.name) {
+                        cx.lines.emit(&line);
+                    }
                 }
             }
         }
@@ -225,14 +259,14 @@ struct Fetcher<'a> {
 
 impl Fetcher<'_> {
     /// `downloadArtifactInternal` or `downloadArtifactPublic`: one artifact into its directory;
-    /// answers whether its digest is not the listed one.
-    fn fetch(&self, planned: &Planned) -> Result<bool, Error> {
+    /// answers whether its digest is not the listed one. `share` is as in [`reading`].
+    fn fetch(&self, planned: &Planned, share: u64) -> Result<bool, Error> {
         let dir = planned.path.as_str();
         make_dir(self.lines, dir)?;
         let (url, resign) = self.signed(&planned.artifact)?;
         self.lines.info(format!("Redirecting to blob download url: {}", scrub(&url)));
         self.lines.info(format!("Starting download of artifact to: {dir}"));
-        let sha256_hex = self.extract(url, resign, dir).map_err(Error::Extract)?;
+        let sha256_hex = self.extract(url, resign, dir, (planned.artifact.size, share)).map_err(Error::Extract)?;
         self.lines.info(format!("SHA256 digest of downloaded artifact is {sha256_hex}"));
         self.lines.info("Artifact download completed successfully.");
         let expected = planned.artifact.digest.as_deref();
@@ -264,9 +298,15 @@ impl Fetcher<'_> {
         }
     }
 
-    /// Reads the blob at `url` into `dir`, unpacked when the stock download unpacks it; answers
-    /// the SHA-256 of its bytes in hex.
-    fn extract(&self, url: String, resign: Resign, dir: &str) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+    /// Reads the blob at `url`, listed as `listed` bytes, into `dir`, unpacked when the stock
+    /// download unpacks it; answers the SHA-256 of its bytes in hex.
+    fn extract(
+        &self,
+        url: String,
+        resign: Resign,
+        dir: &str,
+        (listed, share): (u64, u64),
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let path = url_path(&url).to_owned();
         let options = BlobOptions {
             connections: MOST_CONNECTIONS as usize,
@@ -275,9 +315,11 @@ impl Fetcher<'_> {
             user_agent: self.user_agent.clone(),
         };
         let blob = Blob::new(url, resign, &options);
-        let head = blob.head()?;
-        let ranges = BlobRanges { blob: &blob, len: head.size };
-        let options = unpack::Options { connections: connections_for(head.size), ..unpack::Options::default() };
+        // An artifact of one span is asked for whole at once, a larger one for a byte that tells
+        // how far the store is.
+        let head = blob.head(if listed <= unpack::Options::default().span_bytes as u64 { listed } else { 1 })?;
+        let ranges = BlobRanges { blob: &blob, head };
+        let options = reading(head.size, head.round_trip, share);
         if !self.saves_raw_payloads {
             return Ok(hex(&unpack::unpack(&ranges, Path::new(dir), options)?.digest.0));
         }
@@ -333,16 +375,20 @@ fn url_path(url: &str) -> &str {
 /// A [`Blob`] read by [`unpack`].
 struct BlobRanges<'a> {
     blob: &'a Blob,
-    len: u64,
+    head: &'a Head,
 }
 
 impl unpack::Ranges for BlobRanges<'_> {
     fn len(&self) -> u64 {
-        self.len
+        self.head.size
     }
 
     fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        self.blob.read_range(offset, len)
+        let first = usize::try_from(offset).ok().and_then(|at| self.head.first.get(at..at + len));
+        match first {
+            Some(bytes) => Ok(bytes.to_vec()),
+            None => self.blob.read_range(offset, len),
+        }
     }
 }
 
@@ -351,11 +397,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connections_grow_by_8_mib_from_1_to_32() {
+    fn connections_grow_with_the_size_and_the_distance_up_to_32() {
         let mib = 1 << 20;
-        let picked: Vec<usize> =
-            [0, 1, 8 * mib, 8 * mib + 1, 100 * mib, 256 * mib, 10_000 * mib].into_iter().map(connections_for).collect();
-        assert_eq!(picked, [1, 1, 1, 2, 13, 32, 32]);
+        let sizes = [0, 1, 8 * mib, 8 * mib + 1, 42 * mib, 100 * mib, 256 * mib, 10_000 * mib];
+        let picked = |millis, share| {
+            sizes.map(|size| reading(size, Duration::from_millis(millis), share)).map(|read| (read.connections, read.span_bytes >> 18))
+        };
+        assert_eq!(picked(1, 32), [1, 1, 1, 2, 6, 13, 32, 32].map(|connections| (connections, 16)));
+        assert_eq!(picked(100, 32), [(1, 4), (1, 4), (5, 4), (6, 4), (27, 4), (32, 6), (32, 16), (32, 16)]);
+        // Beside others an artifact keeps to its share, but reads on no fewer than it would near.
+        assert_eq!(picked(100, 8).map(|read| read.0), [1, 1, 5, 6, 8, 13, 32, 32]);
     }
 
     #[test]
