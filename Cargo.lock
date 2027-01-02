@@ -342,7 +342,6 @@ name = "ghartifact"
 version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
- "crossbeam-channel",
  "fake-github",
  "rustls",
  "serde",

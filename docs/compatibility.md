@@ -297,8 +297,14 @@ Download:
   the same files. A `compression-level` of 0 stores; any other level `L` runs libdeflate's
   level `L + 1`, which makes a zip no larger than zlib's level `L` and makes it faster. Files are
   read and compressed on every core in 4 MiB chunks.
-- Upload sends its 8 MiB blocks on 8 connections when `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` is
-  not set, where the stock action uses 5; when it is set, the stock rules and caps apply.
+- Upload sends its blocks on 16 connections when `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` is not
+  set, where the stock action uses 5; when it is set, the stock rules and caps apply. A block holds
+  44 KiB to 8 MiB, as much as there is for each free connection, where the stock action's all hold
+  8 MiB, and a zip of up to 132 KiB is sent in one request without a block list. The log counts the
+  bytes sent at each 8 MiB, as the stock action's does.
+- Upload makes the zip while the artifact is being created, where the stock action makes it
+  after. Nothing is sent before the artifact is created, the lines come in the stock order, and an
+  artifact that could not be created fails with the stock line, whatever became of the zip.
 - Every request, service, REST, block and range alike, waits at most 30 seconds to connect and
   30 seconds for each byte it sends to be taken, and every request but a block upload 30
   seconds for each byte of its answer: the stock download's stall time,
@@ -319,14 +325,12 @@ Download:
   says how many block requests were raced; a block request that fails is tried again by the
   Azure storage SDK's rules. Before 3 blocks have finished no request runs long by them, and the
   silence of its answer is what races a first block.
-- Download reads each artifact on parallel ranges, one connection per 8 MiB of it from 1 to 32,
-  and unpacks it as the ranges arrive. When the store is far, a connection carries as much less,
-  down to 1 MiB, and there are more of them, up to 32 for all the artifacts fetched at once. A
-  range that runs long is raced by another request, a failed or silent range is tried again on
-  a new connection, and an expired URL is signed anew; the first range read, all of an artifact
-  of up to 4 MiB or the last 64 KiB of a larger one, is freed by the 30 seconds of silence
-  alone. The stock download reads one stream, gives up on 30 seconds of silence, and starts the
-  whole artifact again up to five times.
+- Download reads each artifact on parallel ranges and unpacks it as the ranges arrive. It asks for
+  the first ranges all at once, each of 20 KiB to 2 MiB on a connection of its own, and uses up to
+  128 connections for all the artifacts fetched at once. A range that runs long, or whose bytes stop
+  coming, is raced by another request, a failed or silent range is tried again on a new connection,
+  and an expired URL is signed anew. The stock download reads one stream, gives up on 30 seconds of
+  silence, and starts the whole artifact again up to five times.
 - Download fetches five artifacts at a time, or fifteen when each is under 1 MiB, and, after one
   fails, still fetches the rest, then fails with the first failed group's error. The stock
   action starts every artifact's download at once and waits for them five at a time; it fails

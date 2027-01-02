@@ -3,14 +3,22 @@
 - **Upload.** Files are read and compressed on every core. Each file is cut into 4 MiB chunks, each
   chunk is compressed on its own with libdeflate, and the chunks are joined into one ordinary
   DEFLATE stream per file. This needs one small addition to libdeflate, kept as a patch in
-  `third_party/`. The zip is written straight into parallel block uploads, with no temporary file.
-  A block upload that runs long, or whose answer is silent for 30 seconds past the time its
-  body took to write, is raced by a second request on a new connection.
-- **Download.** The zip's directory is read first, then the artifact is fetched in parallel ranges,
-  on more connections the farther GitHub's store is, up to 32, and files are inflated on every
-  core as their bytes arrive. A range that runs long is raced by a second request, and one on
-  which no byte moves for 30 seconds is read again on a new connection. Each file's checksum and
-  size are verified.
+  `third_party/`. The zip is made while the artifact is being created, and written straight into
+  parallel block uploads, with no temporary file. What waits to be sent is shared out among the
+  free connections in many small blocks, as a new connection carries little in its first round
+  trips; a small zip goes in one request. A block upload that runs long, or whose answer is silent
+  for 30 seconds past the time its body took to write, is raced by a second request on a new
+  connection.
+- **A store known ahead.** GitHub keeps all artifacts of a run in one store and names it only once
+  an artifact is created. A machine that knows it before, from an earlier artifact or log of the
+  run, may set `FAST_ARTIFACT_STORE` to its address, `https://<host>`: an upload then connects to
+  it while the artifact is being created. Nothing else depends on it: every byte of an
+  artifact goes to the address GitHub names.
+- **Download.** The artifact is fetched in many parallel ranges, all asked for at once, the zip's
+  directory at its end among them, and files are inflated on every core as their bytes arrive. A
+  range that runs long, or whose bytes stop coming, is raced by a second request, and one on which
+  no byte moves for 30 seconds is read again on a new connection. Each file's checksum and size are
+  verified.
 - **Same zip format.** DEFLATE entries, zip64 where needed, UTF-8 names. Nothing a reader has to
   know about.
 

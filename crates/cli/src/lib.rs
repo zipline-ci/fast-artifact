@@ -41,8 +41,8 @@ pub enum Error {
     /// An artifact could not be fetched, unpacked or saved.
     #[error("Unable to download and extract artifact")]
     Extract(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// A download thread ended in a panic.
-    #[error("a download thread panicked")]
+    /// A thread of the command ended in a panic.
+    #[error("a thread panicked")]
     Panicked,
     /// An artifact planned for download that this download did not list: a fault of its own.
     #[error("artifact {0} is planned for download but was not listed")]

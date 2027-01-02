@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ghartifact::Stopper;
+use ghartifact::Control;
 
 use crate::Error;
 
@@ -45,8 +45,8 @@ pub struct Watchdog {
 }
 
 impl Watchdog {
-    /// Watches the upload `stopper` stops, whose last block was sent at the time `last` holds.
-    pub fn start(timeout_ms: i64, last: Arc<Mutex<Instant>>, stopper: Stopper) -> Result<Self, Error> {
+    /// Watches the upload `upload` controls, whose last block was sent at the time `last` holds.
+    pub fn start(timeout_ms: i64, last: Arc<Mutex<Instant>>, upload: Control) -> Result<Self, Error> {
         let over = Arc::new((Mutex::new(false), Condvar::new()));
         let fired = Arc::new(AtomicBool::new(false));
         let tick_ms = if timeout_ms > NODE_TIMEOUT_MAX_MS { NODE_TIMEOUT_MIN_MS } else { timeout_ms.max(NODE_TIMEOUT_MIN_MS) };
@@ -72,7 +72,7 @@ impl Watchdog {
                     let quiet = last.lock().unwrap_or_else(PoisonError::into_inner).elapsed().as_millis();
                     if i128::try_from(quiet).unwrap_or(i128::MAX) > i128::from(timeout_ms) {
                         firing.store(true, Ordering::SeqCst);
-                        stopper.stop(ghartifact::Error::Stalled);
+                        upload.stop(ghartifact::Error::Stalled);
                         return;
                     }
                 }
