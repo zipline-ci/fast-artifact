@@ -38,7 +38,7 @@ const SMALL: u64 = 1 << 20;
 
 /// The fewest bytes asked for on a connection: what the store sends on a new one before it waits
 /// for a round trip, and then twice as much with each.
-const LEAST_PIECE: u64 = 24 << 10;
+const LEAST_PIECE: u64 = 20 << 10;
 
 /// The most bytes asked for ahead on a connection, so what the connections hold stays bounded.
 const MOST_PIECE: u64 = 2 << 20;
@@ -464,17 +464,17 @@ mod tests {
         let read = reading(20 * kib, 64);
         assert_eq!((read.connections, read.ahead.len(), read.end), (1, 0, (0, 20 * kib)));
         let read = reading(40 * kib, 64);
-        assert_eq!((read.connections, &read.ahead[..], read.end), (2, &[(0, 16 << 10)][..], (16 * kib, 24 * kib)));
+        assert_eq!((read.connections, &read.ahead[..], read.end), (2, &[(0, 20 << 10)][..], (20 * kib, 20 * kib)));
         let read = reading(mib, 128);
-        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1), (43, 42, 24 << 10));
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1), (52, 51, 20 << 10));
         assert!(whole(&read));
         let read = reading(20 * mib, 128);
-        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1 >> 10, read.span), (64, 63, 334, 1 << 20));
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1 >> 10, read.span), (64, 63, 340, 1 << 20));
         assert!(whole(&read));
         let read = reading(1000 * mib, 128);
-        assert_eq!((read.connections, read.ahead.len(), read.ahead[124], read.span), (128, 127, (124 * 2 * mib, 2 << 20), 2 << 20));
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[123], read.span), (128, 127, (123 * 2 * mib, 2 << 20), 2 << 20));
         let directory = 1000 * mib - unpack::TAIL_LEN as u64;
-        assert_eq!(read.ahead[125], (directory, 24 << 10), "the zip's end comes as soon as its start");
+        assert_eq!(read.ahead[124], (directory, 20 << 10), "the zip's end comes as soon as its start");
         let connections = |size, share| reading(size, share).connections;
         assert_eq!(connections(100 * mib, 128), 67);
         assert_eq!(connections(300 * mib, 25), 32, "beside others a large one is read on more than its share");
