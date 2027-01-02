@@ -3,8 +3,10 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::thread;
 
 use common::{Job, expected, sha256_hex, tree, zip_of};
 use fast_artifact::download;
@@ -291,24 +293,39 @@ fn a_download_whose_every_request_stalls_fails_with_a_line_and_does_not_hang() {
     );
 }
 
+/// Three million bytes that differ from place to place.
+fn large() -> Vec<u8> {
+    (0..3_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect()
+}
+
 #[test]
-fn a_far_store_is_read_on_more_connections_than_a_near_one() {
-    let opened = |round_trip_ms| {
-        let job = Job::new("distance");
-        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
-        job.fake.add_artifact("raw", data.clone(), "text/plain");
-        // Opening a connection takes two round trips, and each read one.
-        job.fake.set(|state| {
-            state.network.connect = std::time::Duration::from_millis(2 * round_trip_ms);
-            state.range_delay = std::time::Duration::from_millis(round_trip_ms);
+fn every_range_of_an_artifact_is_asked_for_before_the_first_answer() {
+    let job = Job::new("at-once");
+    job.fake.add_artifact("raw", large(), "text/plain");
+    job.fake.set(|state| state.gate_closed = true);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            job.fake.wait_until(|state| state.ranges.len() == 64);
+            job.fake.set(|state| state.gate_closed = false);
         });
         let ran = job.run(download::run, &job.env(&[("name", "raw"), ("path", "out")]));
         assert!(!ran.failed, "{:#?}", ran.lines);
-        assert!(ran.has(&format!("SHA256 digest of downloaded artifact is {}", sha256_hex(&data))));
-        job.fake.inner().connections - 1
-    };
-    assert_eq!(opened(0), 2, "one per 8 MiB");
-    assert_eq!(opened(100), 6, "one per 1.6 MiB");
+        assert!(ran.has(&format!("SHA256 digest of downloaded artifact is {}", sha256_hex(&large()))));
+    });
+    let ranges: BTreeSet<(u64, u64)> = job.fake.inner().ranges.iter().copied().collect();
+    assert_eq!(ranges.len(), 64, "and no other after it, races of a slow one aside");
+}
+
+#[test]
+fn an_artifact_of_another_size_than_listed_is_read_by_what_its_head_says() {
+    for listed in [1, 2_990_000, 3_001_000, 9_000_000] {
+        let job = Job::new("other-size");
+        job.fake.add_artifact("raw", large(), "text/plain");
+        job.fake.set(|state| state.artifacts[0].size = listed);
+        let ran = job.run(download::run, &job.env(&[("name", "raw"), ("path", "out")]));
+        assert!(!ran.failed, "{listed}: {:#?}", ran.lines);
+        assert!(ran.has(&format!("SHA256 digest of downloaded artifact is {}", sha256_hex(&large()))));
+    }
 }
 
 #[test]

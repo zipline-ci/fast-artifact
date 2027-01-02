@@ -14,11 +14,10 @@
   run, may set `FAST_ARTIFACT_STORE` to its address, `https://<host>`: an upload then connects to
   it while the artifact is being created. Nothing else depends on it: every byte of an
   artifact goes to the address GitHub names.
-- **Download.** The zip's directory is read first, then the artifact is fetched in parallel ranges,
-  on more connections the farther GitHub's store is, up to 32, and files are inflated on every
-  core as their bytes arrive. A range that runs long is raced by a second request, and one on
-  which no byte moves for 30 seconds is read again on a new connection. Each file's checksum and
-  size are verified.
+- **Download.** The artifact is fetched in many parallel ranges, all asked for at once, the zip's
+  directory at its end among them, and files are inflated on every core as their bytes arrive. A
+  range that runs long is raced by a second request, and one on which no byte moves for 30 seconds
+  is read again on a new connection. Each file's checksum and size are verified.
 - **Same zip format.** DEFLATE entries, zip64 where needed, UTF-8 names. Nothing a reader has to
   know about.
 

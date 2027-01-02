@@ -8,8 +8,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use fake_github::{self as fake, Fake};
 use ghartifact::{
-    BackendIds, Blob, BlobOptions, BlockUpload, Config, Filter, Level, Listing, Progress, Rest, RestArtifact, RestConfig, RestRetry, Retry,
-    Run, STALL_TIMEOUT, Service, TwirpRetry, UploadOptions, user_agent,
+    Ahead, BackendIds, Blob, BlobOptions, BlockUpload, Config, Filter, Level, Listing, Progress, Rest, RestArtifact, RestConfig, RestRetry,
+    Retry, Run, STALL_TIMEOUT, Service, TwirpRetry, UploadOptions, user_agent,
 };
 use sha2::{Digest, Sha256};
 
@@ -432,6 +432,37 @@ fn a_stalled_range_is_raced_and_the_second_request_wins() {
     assert_eq!(state.stalled, 1, "the first request is still held when the read returns");
     assert_eq!(state.ranges.iter().filter(|r| r.0 == 40_960).count(), 2);
     assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+}
+
+#[test]
+fn ranges_asked_for_ahead_are_read_with_what_lies_between_and_after_them() {
+    let fake = Fake::start();
+    let data = bytes(200_000);
+    fake.put_blob("big", data.clone());
+    // Long enough that no range on loopback runs long by the others' times and is raced.
+    fake.set(|state| state.range_delay = Duration::from_millis(50));
+    let blob = Blob::new(fake.url("big", 0), no_resign(), &blob_options());
+    thread::scope(|scope| {
+        let ahead = Ahead::start(scope, &blob, &[(0, 70_000), (70_000, 30_000), (150_000, 10_000)]);
+        fake.wait_until(|state| state.ranges.len() == 3);
+        let read = |offset: usize, len: usize| assert_eq!(ahead.read_range(offset as u64, len).unwrap(), data[offset..offset + len]);
+        read(60_000, 40_000);
+        assert_eq!(fake.inner().ranges.len(), 3, "the pieces hold them");
+        read(90_000, 110_000);
+        assert_eq!(fake.inner().ranges[3..], [(100_000, 149_999), (160_000, 199_999)], "what no piece holds is asked for");
+        read(0, 60_000);
+        read(0, 10);
+        assert_eq!(fake.inner().ranges[5..], [(0, 9)], "a large piece read to its end is let go");
+        read(70_000, 10);
+        assert_eq!(fake.inner().ranges.len(), 6, "a small one is kept");
+    });
+
+    fake.set(|state| state.fail_ranges = u32::MAX);
+    thread::scope(|scope| {
+        let ahead = Ahead::start(scope, &blob, &[(0, 1000)]);
+        let error = ahead.read_range(0, 10).unwrap_err().to_string();
+        assert!(error.contains("/blob/big: HTTP 500"), "{error}");
+    });
 }
 
 /// The silence the stall cases give a request, short so they stay fast.

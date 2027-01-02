@@ -8,6 +8,7 @@
 //! lists another run's artifacts and finds their download URLs through GitHub's REST API, as the
 //! stock download does when it is given a token.
 
+mod ahead;
 mod blob;
 mod http;
 mod line;
@@ -17,6 +18,7 @@ mod service;
 mod time;
 mod upload;
 
+pub use ahead::Ahead;
 pub use blob::{Blob, BlobOptions, Head, Resign};
 pub use http::{Retry, STALL_TIMEOUT};
 pub use names::{mime_type, validate_name, validate_path};

@@ -18,9 +18,8 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
-use ghartifact::{Blob, BlobOptions, Filter, Head, Listing, Resign, Rest, RestConfig, Run, Service};
+use ghartifact::{Ahead, Blob, BlobOptions, Filter, Head, Listing, Resign, Rest, RestConfig, Run, Service};
 use inputs::download::{self as stock, Artifact, DownloadInputs, Planned, Query};
 use inputs::js;
 
@@ -37,17 +36,29 @@ const SMALL_DOWNLOADS: usize = 3 * PARALLEL_DOWNLOADS;
 /// Bytes under which an artifact is small.
 const SMALL: u64 = 1 << 20;
 
-/// Bytes a range connection is worth where a round trip to blob storage takes [`NEAR`] or less:
-/// a stream gives 14 to 19 MB/s there, so a connection, which costs about 100 ms to open, pays
-/// for itself on about this much. A stream gives less the longer the round trip is.
-const BYTES_A_CONNECTION: u64 = 8 << 20;
+/// The fewest bytes asked for on a connection: what the store sends on a new one before it waits
+/// for a round trip, and then twice as much with each.
+const LEAST_PIECE: u64 = 24 << 10;
 
-/// See [`BYTES_A_CONNECTION`].
-const NEAR: Duration = Duration::from_millis(20);
+/// The most bytes asked for ahead on a connection, so what the connections hold stays bounded.
+const MOST_PIECE: u64 = 2 << 20;
 
-/// The most connections one artifact is read on, and all fetched at once where distance adds
-/// some: 32 ranges give 200 to 300 MB/s, a runner's link from blob storage.
-const MOST_CONNECTIONS: u64 = 32;
+/// The connections all artifacts fetched at once are read on, shared out by their sizes.
+const CONNECTIONS: u64 = 128;
+
+/// The most connections an artifact is read on for the sake of a quick start.
+const MOST_AT_START: u64 = 64;
+
+/// Bytes an artifact has a connection for within its share, whatever a quick start needs: a stream
+/// from a far store gives some 5 MB/s, and a runner's link takes 100 MB/s and more.
+const BYTES_IN_SHARE: u64 = 3 << 19;
+
+/// Bytes an artifact has a connection for beyond its share, up to [`MOST_BEYOND`], so several
+/// large ones at once are no slower for being together.
+const BYTES_BEYOND: u64 = 8 << 20;
+
+/// See [`BYTES_BEYOND`].
+const MOST_BEYOND: u64 = 32;
 
 /// Runs the download; a failure is written as the stock action writes it.
 pub fn run(cx: &Context) {
@@ -70,21 +81,41 @@ pub fn uncovered(cx: &Context) -> Option<String> {
     DownloadInputs::read(cx.env, &cx.cwd, cx.behaviour).ok().and_then(|inputs| inputs.pattern_uncovered())
 }
 
-/// How an artifact of `size` bytes is read where a round trip to blob storage takes `round_trip`:
-/// on one connection per 8 MiB, at least 1 and at most 32. Farther than [`NEAR`] a connection
-/// carries as much less, down to 1 MiB, and there are more of them while they stay within
-/// `share`; a span is then half of what a connection carries, at least 1 MiB.
-fn reading(size: u64, round_trip: Duration, share: u64) -> unpack::Options {
-    let near = unpack::Options::default();
-    let least = size.div_ceil(BYTES_A_CONNECTION).clamp(1, MOST_CONNECTIONS);
-    let worth = u128::from(BYTES_A_CONNECTION) * NEAR.as_millis() / round_trip.max(NEAR).as_millis();
-    let worth = u64::try_from(worth).unwrap_or(BYTES_A_CONNECTION).max(1 << 20);
-    let connections = size.div_ceil(worth).min(share).max(least);
-    let span_bytes = (size / connections).max(worth) / 2;
-    unpack::Options {
-        connections: usize::try_from(connections).unwrap_or(1),
-        span_bytes: usize::try_from(span_bytes).unwrap_or(near.span_bytes).clamp(1 << 20, near.span_bytes),
-        ..near
+/// How an artifact is read.
+#[derive(Debug, PartialEq, Eq)]
+struct Reading {
+    /// Connections.
+    connections: usize,
+    /// The ranges asked for at once, before the zip's directory is known, each an offset and a
+    /// length: the artifact from its start in a like piece for each connection, and the rest of
+    /// the zip's end.
+    ahead: Vec<(u64, usize)>,
+    /// The range whose answer also tells what the blob is: the artifact's last bytes.
+    end: (u64, u64),
+    /// Bytes a span the files are unpacked from holds at most.
+    span: usize,
+}
+
+/// How an artifact of `size` bytes is read on `share` connections, or as many more as its size
+/// calls for.
+fn reading(size: u64, share: u64) -> Reading {
+    let start = size.div_ceil(LEAST_PIECE).min(MOST_AT_START);
+    let beyond = size.div_ceil(BYTES_BEYOND).min(MOST_BEYOND);
+    let connections = size.div_ceil(BYTES_IN_SHARE).max(start).min(share).max(beyond).max(1);
+    let end = size.saturating_sub(LEAST_PIECE);
+    // The zip's end, where its directory is, is read first: it has pieces of its own.
+    let directory = size.saturating_sub(unpack::TAIL_LEN as u64);
+    let last = (end - directory).div_ceil(LEAST_PIECE);
+    let pieces = connections.saturating_sub(1 + last).max(1);
+    let piece = directory.div_ceil(pieces).clamp(LEAST_PIECE, MOST_PIECE);
+    let cut = |from: u64, until: u64, piece: u64| {
+        (from..until).step_by(piece as usize).map(move |start| (start, piece.min(until - start) as usize))
+    };
+    Reading {
+        connections: connections as usize,
+        ahead: cut(0, directory, piece).take(pieces as usize).chain(cut(directory, end, LEAST_PIECE)).collect(),
+        end: (end, size - end),
+        span: piece.max(1 << 20) as usize,
     }
 }
 
@@ -190,7 +221,7 @@ fn download(cx: &Context) -> Result<(), Error> {
         let (batch, rest) = left.split_at(left.len().min(if small { SMALL_DOWNLOADS } else { PARALLEL_DOWNLOADS }));
         left = rest;
         // Every artifact gets a connection, and the others in proportion to its size.
-        let (spare, bytes) = (MOST_CONNECTIONS - batch.len() as u64, batch.iter().map(|planned| planned.artifact.size).sum::<u64>());
+        let (spare, bytes) = (CONNECTIONS - batch.len() as u64, batch.iter().map(|planned| planned.artifact.size).sum::<u64>());
         let share = |planned: &Planned| 1 + spare * planned.artifact.size / bytes.max(1);
         let mut outcomes: Vec<Result<bool, Error>> = thread::scope(|scope| {
             let running: Vec<_> = batch.iter().map(|planned| scope.spawn(|| fetcher.fetch(planned, share(planned)))).collect();
@@ -309,25 +340,39 @@ impl Fetcher<'_> {
     ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
         let path = url_path(&url).to_owned();
         let options = BlobOptions {
-            connections: MOST_CONNECTIONS as usize,
+            connections: CONNECTIONS as usize,
             retry: self.tuning.storage,
             silence: self.tuning.silence,
             user_agent: self.user_agent.clone(),
         };
         let blob = Blob::new(url, resign, &options);
-        // The first request brings a small artifact whole and a larger zip's end, which is read
-        // before the rest, and tells how far the store is.
-        let whole = listed <= unpack::Options::default().span_bytes as u64;
-        let first = if whole { listed } else { unpack::TAIL_LEN as u64 };
-        let head = blob.head(listed - first, first)?;
-        let ranges = BlobRanges { blob: &blob, head };
-        let options = reading(head.size, head.round_trip, share);
+        let reading = reading(listed, share);
+        thread::scope(|scope| {
+            let ahead = Ahead::start(scope, &blob, &reading.ahead);
+            let head = blob.head(reading.end.0, reading.end.1)?;
+            // An artifact that is not as long as listed is read by what its head says.
+            let ahead = if head.size == listed { ahead } else { Ahead::start(scope, &blob, &[]) };
+            let options = unpack::Options { connections: reading.connections, span_bytes: reading.span, ..unpack::Options::default() };
+            self.write(&path, dir, &BlobRanges { ahead, head }, options)
+        })
+    }
+
+    /// Writes the blob `ranges` reads, whose URL has the path `path`, into `dir`, as
+    /// [`Fetcher::extract`] says.
+    fn write(
+        &self,
+        path: &str,
+        dir: &str,
+        ranges: &BlobRanges<'_>,
+        options: unpack::Options,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let head = ranges.head;
         if !self.saves_raw_payloads {
-            return Ok(hex(&unpack::unpack(&ranges, Path::new(dir), options)?.digest.0));
+            return Ok(hex(&unpack::unpack(ranges, Path::new(dir), options)?.digest.0));
         }
         let content_type = head.content_type.as_deref().unwrap_or_default();
         let mime = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
-        let zip = unpack::is_zip(content_type, &path);
+        let zip = unpack::is_zip(content_type, path);
         let disposition = head.content_disposition.as_deref().unwrap_or_default();
         let file_name = unpack::raw_name(disposition);
         self.lines.debug(format!(
@@ -337,11 +382,11 @@ impl Fetcher<'_> {
         ));
         self.lines.debug(format!("Content-Disposition: {disposition}, fileName: {}", file_name.as_deref().unwrap_or("artifact")));
         let digest = if zip && !self.skip_decompress {
-            unpack::unpack(&ranges, Path::new(dir), options)?.digest
+            unpack::unpack(ranges, Path::new(dir), options)?.digest
         } else {
             let file = js::join(dir, &file_name?);
             self.lines.info(format!("Downloading raw file (non-zip) to: {file}"));
-            unpack::save(&ranges, Path::new(&file), options)?
+            unpack::save(ranges, Path::new(&file), options)?
         };
         Ok(hex(&digest.0))
     }
@@ -376,7 +421,7 @@ fn url_path(url: &str) -> &str {
 
 /// A [`Blob`] read by [`unpack`].
 struct BlobRanges<'a> {
-    blob: &'a Blob,
+    ahead: Ahead<'a>,
     head: &'a Head,
 }
 
@@ -386,11 +431,16 @@ impl unpack::Ranges for BlobRanges<'_> {
     }
 
     fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-        let at = offset.checked_sub(self.head.offset).and_then(|at| usize::try_from(at).ok());
-        match at.and_then(|at| self.head.bytes.get(at..at + len)) {
-            Some(bytes) => Ok(bytes.to_vec()),
-            None => self.blob.read_range(offset, len),
-        }
+        let end = &self.head.bytes;
+        // What lies in the head's bytes comes from them: `before` bytes do not.
+        let before = usize::try_from(self.head.offset.saturating_sub(offset)).unwrap_or(usize::MAX).min(len);
+        let from = usize::try_from(offset.saturating_sub(self.head.offset)).unwrap_or(usize::MAX);
+        let Some(last) = from.checked_add(len - before).and_then(|until| end.get(from..until)) else {
+            return self.ahead.read_range(offset, len);
+        };
+        let mut bytes = self.ahead.read_range(offset, before)?;
+        bytes.extend_from_slice(last);
+        Ok(bytes)
     }
 }
 
@@ -399,19 +449,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn connections_grow_with_the_size_and_the_distance_up_to_32() {
-        let mib = 1 << 20;
-        let sizes = [0, 1, 8 * mib, 8 * mib + 1, 42 * mib, 100 * mib, 256 * mib, 10_000 * mib];
-        let picked = |millis, share| {
-            sizes.map(|size| reading(size, Duration::from_millis(millis), share)).map(|read| (read.connections, read.span_bytes >> 18))
+    fn an_artifact_is_asked_for_at_once_in_a_piece_for_each_connection() {
+        let (kib, mib) = (1 << 10, 1 << 20);
+        let whole = |reading: &Reading| {
+            let mut at = 0;
+            for &(offset, len) in &reading.ahead {
+                assert_eq!(offset, at, "no gap and no byte twice");
+                at += len as u64;
+            }
+            at == reading.end.0
         };
-        assert_eq!(picked(1, 32), [1, 1, 1, 2, 6, 13, 32, 32].map(|connections| (connections, 16)));
-        assert_eq!(picked(100, 32), [(1, 4), (1, 4), (6, 4), (6, 4), (27, 4), (32, 6), (32, 16), (32, 16)]);
-        assert_eq!(picked(20, 32), picked(1, 32));
-        assert_eq!(picked(30, 32).map(|read| read.0), [1, 1, 2, 2, 8, 19, 32, 32]);
-        assert_eq!(picked(10_000, 32)[2], (8, 4), "never under 1 MiB a connection");
-        // Beside others an artifact keeps to its share, but reads on no fewer than it would near.
-        assert_eq!(picked(100, 8).map(|read| read.0), [1, 1, 6, 6, 8, 13, 32, 32]);
+        let read = reading(0, 64);
+        assert_eq!((read.connections, read.ahead.len(), read.end), (1, 0, (0, 0)));
+        let read = reading(20 * kib, 64);
+        assert_eq!((read.connections, read.ahead.len(), read.end), (1, 0, (0, 20 * kib)));
+        let read = reading(40 * kib, 64);
+        assert_eq!((read.connections, &read.ahead[..], read.end), (2, &[(0, 16 << 10)][..], (16 * kib, 24 * kib)));
+        let read = reading(mib, 128);
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1), (43, 42, 24 << 10));
+        assert!(whole(&read));
+        let read = reading(20 * mib, 128);
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[0].1 >> 10, read.span), (64, 63, 334, 1 << 20));
+        assert!(whole(&read));
+        let read = reading(1000 * mib, 128);
+        assert_eq!((read.connections, read.ahead.len(), read.ahead[124], read.span), (128, 127, (124 * 2 * mib, 2 << 20), 2 << 20));
+        let directory = 1000 * mib - unpack::TAIL_LEN as u64;
+        assert_eq!(read.ahead[125], (directory, 24 << 10), "the zip's end comes as soon as its start");
+        let connections = |size, share| reading(size, share).connections;
+        assert_eq!(connections(100 * mib, 128), 67);
+        assert_eq!(connections(300 * mib, 25), 32, "beside others a large one is read on more than its share");
+        assert_eq!(connections(90 * mib, 25), 25);
+        assert_eq!(connections(mib, 4), 4);
     }
 
     #[test]
