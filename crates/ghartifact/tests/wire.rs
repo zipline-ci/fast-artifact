@@ -435,6 +435,25 @@ fn a_stalled_range_is_raced_and_the_second_request_wins() {
 }
 
 #[test]
+fn a_range_of_which_no_byte_comes_is_raced_long_before_four_times_its_time() {
+    let usual = Duration::from_millis(300);
+    let fake = Fake::start();
+    let data = bytes(64 << 10);
+    fake.put_blob("big", data.clone());
+    fake.set(|s| s.range_delay = usual);
+    let blob = Blob::new(fake.url("big", 0), no_resign(), &blob_options());
+    for offset in [0, 4096, 8192] {
+        blob.read_range(offset, 4096).unwrap();
+    }
+    fake.set(|s| {
+        s.stall.insert(40_960);
+    });
+    let start = Instant::now();
+    assert_eq!(blob.read_range(40_960, 4096).unwrap(), data[40_960..45_056]);
+    assert!(start.elapsed() < usual * 4, "{:?}", start.elapsed());
+}
+
+#[test]
 fn ranges_asked_for_ahead_are_read_with_what_lies_between_and_after_them() {
     let fake = Fake::start();
     let data = bytes(200_000);

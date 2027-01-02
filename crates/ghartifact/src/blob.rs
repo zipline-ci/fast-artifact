@@ -20,6 +20,10 @@ pub type Resign = Box<dyn Fn() -> Result<String, Error> + Send + Sync>;
 /// median says it needs is raced by a second request.
 pub(crate) const HEDGE_AFTER: u32 = 4;
 
+/// The least time no byte of a range may have come for it to be raced sooner than that: once it
+/// has run half as long again as it needs, and no byte came for half the time it needs.
+const STILL: Duration = Duration::from_millis(300);
+
 /// Requests that race for one range or block at most.
 pub(crate) const RACERS: usize = 3;
 
@@ -57,9 +61,9 @@ impl Default for BlobOptions {
 ///
 /// Many threads may call [`Blob::read_range`] at once; each request takes a kept-alive
 /// connection of its own. A range, or a [`Blob::head`], that runs four times longer than the median
-/// of the recent ranges says it needs is raced by another request for it, and again after as long,
-/// up to three requests; the first whole answer wins and the others stop reading and drop their
-/// connections.
+/// of the recent ranges says it needs, or half as long again while its bytes stopped coming, is
+/// raced by another request for it, and again after as long, up to three requests; the first whole
+/// answer wins and the others stop reading and drop their connections.
 /// A request on which no byte moves for [`BlobOptions::silence`] fails, so the first ranges, which
 /// have no recent ones to be raced by, are freed too. A `403` signs a new URL once and tries
 /// again. Other failures are tried again by [`BlobOptions::retry`], each try on another
@@ -137,7 +141,7 @@ impl Blob {
             return Ok(Vec::new());
         }
         let range = Range { offset, len };
-        let read = self.tried(|agent, url| self.race(agent, url, len, move |agent, url, over| fetch(agent, url, range, over)));
+        let read = self.tried(|agent, url| self.race(agent, url, len, move |agent, url, live| fetch(agent, url, range, live)));
         read.map_err(io::Error::other)
     }
 
@@ -192,14 +196,14 @@ impl Blob {
         agent: &Agent,
         url: &str,
         len: usize,
-        request: impl Fn(&Agent, &str, &AtomicBool) -> Result<T, Miss> + Send + Sync + 'static,
+        request: impl Fn(&Agent, &str, &Live) -> Result<T, Miss> + Send + Sync + 'static,
     ) -> Result<T, Miss> {
         let race = Arc::new(Race {
             agent: agent.clone(),
             url: url.to_owned(),
             len,
             request: Box::new(request),
-            over: AtomicBool::new(false),
+            live: Live { over: AtomicBool::new(false), moved: Mutex::new(Instant::now()) },
             outcomes: Mutex::new(Vec::new()),
         });
         self.launch(&race);
@@ -210,15 +214,18 @@ impl Blob {
             {
                 let mut outcomes = lock(&race.outcomes);
                 if let Some(won) = outcomes.iter().position(Result::is_ok) {
-                    race.over.store(true, Ordering::SeqCst);
+                    race.live.over.store(true, Ordering::SeqCst);
                     return outcomes.swap_remove(won);
                 }
                 if outcomes.len() == launched {
-                    race.over.store(true, Ordering::SeqCst);
+                    race.live.over.store(true, Ordering::SeqCst);
                     return outcomes.remove(0);
                 }
             }
-            let due = (launched < RACERS).then(|| expected(&held, len)).flatten().map(|e| last + e * HEDGE_AFTER);
+            let due = (launched < RACERS).then(|| expected(&held, len)).flatten().map(|e| {
+                let still = *lock(&race.live.moved) + STILL.max(e / 2);
+                (last + e * HEDGE_AFTER).min(still.max(last + e * 3 / 2))
+            });
             match due {
                 Some(due) if Instant::now() >= due => {
                     drop(held);
@@ -242,7 +249,7 @@ impl Blob {
         let racer = Arc::clone(race);
         let spawned = thread::Builder::new().name("blob-range".into()).spawn(move || {
             let start = Instant::now();
-            let outcome = (racer.request)(&racer.agent, &racer.url, &racer.over);
+            let outcome = (racer.request)(&racer.agent, &racer.url, &racer.live);
             times.finished(&racer, outcome, start.elapsed());
         });
         if let Err(error) = spawned {
@@ -269,8 +276,16 @@ enum Miss {
     Fatal(Error),
 }
 
-/// A request to the URL given on the agent given; it may stop once the flag is set.
-type Request<T> = Box<dyn Fn(&Agent, &str, &AtomicBool) -> Result<T, Miss> + Send + Sync>;
+/// A request to the URL given on the agent given.
+type Request<T> = Box<dyn Fn(&Agent, &str, &Live) -> Result<T, Miss> + Send + Sync>;
+
+/// What a race and its requests tell each other.
+struct Live {
+    /// Set once the reader has its answer: the requests still running stop reading.
+    over: AtomicBool,
+    /// When a byte last came.
+    moved: Mutex<Instant>,
+}
 
 /// The requests racing for the same bytes, and their outcomes.
 struct Race<T> {
@@ -280,8 +295,7 @@ struct Race<T> {
     /// How many bytes they ask for.
     len: usize,
     request: Request<T>,
-    /// Set once the reader has its answer: the requests still running stop reading.
-    over: AtomicBool,
+    live: Live,
     outcomes: Mutex<Vec<Result<T, Miss>>>,
 }
 
@@ -387,8 +401,8 @@ fn probe(agent: &Agent, url: &str, part: Option<(u64, u64)>) -> Result<Head, Mis
     Ok(Head { size, content_type, content_disposition, bytes, offset })
 }
 
-/// One request for `range`; stops reading once `over` is set.
-fn fetch(agent: &Agent, url: &str, range: Range, over: &AtomicBool) -> Result<Vec<u8>, Miss> {
+/// One request for `range`; stops reading once its race is over.
+fn fetch(agent: &Agent, url: &str, range: Range, live: &Live) -> Result<Vec<u8>, Miss> {
     const ACTION: &str = "reading a range of";
     let wrong = |problem: String| Error::Answer { action: ACTION, url: scrub(url), problem };
     let last = range.offset + range.len as u64 - 1;
@@ -406,7 +420,7 @@ fn fetch(agent: &Agent, url: &str, range: Range, over: &AtomicBool) -> Result<Ve
     let mut bytes = vec![0; range.len];
     let mut filled = 0;
     while filled < range.len {
-        if over.load(Ordering::SeqCst) {
+        if live.over.load(Ordering::SeqCst) {
             return Err(Miss::Fatal(wrong("the race was won by another request".into())));
         }
         let step = (filled + READ_STEP).min(range.len);
@@ -414,7 +428,10 @@ fn fetch(agent: &Agent, url: &str, range: Range, over: &AtomicBool) -> Result<Ve
             Ok(0) => {
                 return Err(Miss::Again(wrong(format!("the answer ended after {filled} of {} bytes", range.len))));
             }
-            Ok(read) => filled += read,
+            Ok(read) => {
+                filled += read;
+                *lock(&live.moved) = Instant::now();
+            }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(source) => {
                 return Err(Miss::Again(Error::Read { action: ACTION, url: scrub(url), source }));

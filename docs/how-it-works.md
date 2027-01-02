@@ -16,8 +16,9 @@
   artifact goes to the address GitHub names.
 - **Download.** The artifact is fetched in many parallel ranges, all asked for at once, the zip's
   directory at its end among them, and files are inflated on every core as their bytes arrive. A
-  range that runs long is raced by a second request, and one on which no byte moves for 30 seconds
-  is read again on a new connection. Each file's checksum and size are verified.
+  range that runs long, or whose bytes stop coming, is raced by a second request, and one on which
+  no byte moves for 30 seconds is read again on a new connection. Each file's checksum and size are
+  verified.
 - **Same zip format.** DEFLATE entries, zip64 where needed, UTF-8 names. Nothing a reader has to
   know about.
 

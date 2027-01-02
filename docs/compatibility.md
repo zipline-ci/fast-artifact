@@ -327,10 +327,10 @@ Download:
   silence of its answer is what races a first block.
 - Download reads each artifact on parallel ranges and unpacks it as the ranges arrive. It asks for
   the first ranges all at once, each of 24 KiB to 2 MiB on a connection of its own, and uses up to
-  128 connections for all the artifacts fetched at once. A range that runs long is raced by another
-  request, a failed or silent range is tried again on a new connection, and an expired URL is signed
-  anew. The stock download reads one stream, gives up on 30 seconds of silence, and starts the whole
-  artifact again up to five times.
+  128 connections for all the artifacts fetched at once. A range that runs long, or whose bytes stop
+  coming, is raced by another request, a failed or silent range is tried again on a new connection,
+  and an expired URL is signed anew. The stock download reads one stream, gives up on 30 seconds of
+  silence, and starts the whole artifact again up to five times.
 - Download fetches five artifacts at a time, or fifteen when each is under 1 MiB, and, after one
   fails, still fetches the rest, then fails with the first failed group's error. The stock
   action starts every artifact's download at once and waits for them five at a time; it fails
