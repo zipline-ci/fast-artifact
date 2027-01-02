@@ -8,7 +8,6 @@ repository.workspace = true
 
 [dependencies]
 base64.workspace = true
-crossbeam-channel.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true

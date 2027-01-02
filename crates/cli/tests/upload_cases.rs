@@ -6,6 +6,7 @@ mod common;
 use std::fs;
 
 use common::{Job, sha256_hex};
+use fake_github::Fake;
 use fast_artifact::upload;
 
 #[test]
@@ -110,6 +111,21 @@ fn compression_level_0_stores_and_still_unpacks() {
     let down = job.run(fast_artifact::download::run, &job.env(&[("name", "stored"), ("path", "back")]));
     assert!(!down.failed, "{:#?}", down.lines);
     assert_eq!(fs::read(job.workspace.join("back/a.log")).unwrap(), text);
+}
+
+#[test]
+fn the_store_the_machine_names_is_connected_to_while_the_artifact_is_created() {
+    let mut job = Job::new("store-ahead");
+    let store = Fake::start();
+    common::write_files(&job.workspace, &[("f.txt", b"x")]);
+    job.fake.inner().fail_calls = 1;
+    job.twirp_base = std::time::Duration::from_millis(200);
+    let mut env = job.env(&[("name", "ahead"), ("path", "f.txt")]);
+    env.insert("FAST_ARTIFACT_STORE".to_owned(), store.api());
+    let ran = job.run(upload::run, &env);
+    assert!(!ran.failed, "{:#?}", ran.lines);
+    assert_eq!(store.inner().connections, 1);
+    assert!(job.fake.inner().blobs.contains_key("ahead"), "the bytes go where GitHub says");
 }
 
 #[test]

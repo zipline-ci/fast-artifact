@@ -44,8 +44,9 @@ fn quick() -> Retry {
     Retry { tries: 3, delay: Duration::ZERO, max_delay: Duration::ZERO }
 }
 
+/// Blocks of 1024 bytes each, also where a blob could be sent whole.
 fn upload_options(connections: usize, queue: usize) -> UploadOptions {
-    UploadOptions { block_size: 1024, connections, queue, retry: quick(), ..UploadOptions::default() }
+    UploadOptions { block_size: 1024, least_block: 1024, whole: 0, connections, queue, retry: quick(), ..UploadOptions::default() }
 }
 
 fn blob_options() -> BlobOptions {
@@ -88,6 +89,80 @@ fn an_upload_commits_the_bytes_written_on_parallel_connections() {
     let (ids, _) = &state.commits[0];
     assert_eq!(ids.len(), 11);
     assert!(ids.iter().all(|id| id.len() == 64 && id[..48] == ids[0][..48]));
+}
+
+#[test]
+fn a_blob_of_few_bytes_goes_up_whole_in_one_request() {
+    let fake = Fake::start();
+    let url = service(&fake).create("out", Some("text/plain"), None).unwrap();
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let into = Arc::clone(&heard);
+    let progress = Some(Progress(Arc::new(move |sent| into.lock().unwrap().push(sent))));
+    let options = UploadOptions { whole: 3000, content_type: "text/plain".into(), progress, ..upload_options(4, 4) };
+    let data = bytes(3000);
+    let mut upload = BlockUpload::new(&url, UploadOptions { block_size: 4096, ..options.clone() }).unwrap();
+    data.chunks(700).for_each(|piece| upload.write_all(piece).unwrap());
+    let uploaded = upload.finish().unwrap();
+
+    assert_eq!((uploaded.size, uploaded.blocks), (3000, 1));
+    assert_eq!(*heard.lock().unwrap(), [3000]);
+    let state = fake.inner();
+    assert_eq!(*state.blobs["out"].data, data);
+    assert_eq!(state.commits, [(Vec::new(), "text/plain".to_owned())], "one request, and no block list after it");
+    assert_eq!(state.connections, 2, "one for the service and one for the blob");
+    drop(state);
+
+    fake.set(|s| {
+        s.fail_block.insert(0, 1);
+    });
+    let mut upload = BlockUpload::new(&fake.url("again", 0), UploadOptions { block_size: 4096, ..options }).unwrap();
+    upload.write_all(&data).unwrap();
+    upload.finish().unwrap();
+    assert_eq!(*fake.inner().blobs["again"].data, data, "a failed try is sent again");
+}
+
+#[test]
+fn bytes_written_before_the_url_is_known_are_shared_out_once_it_is_and_the_list_takes_an_open_connection() {
+    let fake = Fake::start();
+    fake.set(|s| s.block_delay = Duration::from_millis(20));
+    let data = bytes(4000);
+    let options = UploadOptions { block_size: 4096, least_block: 100, ..upload_options(4, 4) };
+    let mut upload = BlockUpload::unopened(options).unwrap();
+    let control = upload.control();
+    upload.write_all(&data).unwrap();
+    let finishing = thread::spawn(move || upload.finish());
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(fake.inner().connections, 0);
+    control.open(&fake.url("out", 0));
+    assert_eq!(finishing.join().unwrap().unwrap().blocks, 4);
+
+    let state = fake.inner();
+    assert_eq!(*state.blobs["out"].data, data);
+    assert!(state.blobs["out"].staged.is_empty());
+    assert_eq!((state.max_in_flight, state.connections), (4, 4), "a block for each connection, and none opened for the list");
+}
+
+#[test]
+fn connections_to_a_store_known_ahead_are_opened_while_the_url_is_not() {
+    let (fake, other) = (Fake::start(), Fake::start());
+    let data = bytes(3 * 1024);
+    for (store, whole, name, opened) in [(&fake, 0, "known", 3), (&other, 0, "another store", 3), (&other, 4096, "few bytes", 4)] {
+        let options = UploadOptions { store: Some(store.api()), whole, ..upload_options(3, 4) };
+        let mut upload = BlockUpload::unopened(options).unwrap();
+        upload.write_all(&data).unwrap();
+        upload.end();
+        store.wait_until(|inner| inner.connections == opened);
+        thread::sleep(Duration::from_millis(50));
+        upload.control().open(&fake.url(name, 0));
+        assert_eq!(upload.finish().unwrap().size, 3 * 1024);
+        assert_eq!(*fake.inner().blobs[name].data, data);
+        assert_eq!(store.inner().connections, opened, "{name}: none is opened after them");
+    }
+    let options = UploadOptions { store: Some(other.api()), ..upload_options(3, 4) };
+    let mut upload = BlockUpload::new(&fake.url("url known", 0), options).unwrap();
+    upload.write_all(&data).unwrap();
+    upload.finish().unwrap();
+    assert_eq!(other.inner().connections, 4, "a URL that is known leaves nothing to open ahead");
 }
 
 #[test]
@@ -367,7 +442,14 @@ const SILENCE: Duration = Duration::from_millis(300);
 const STALL_CASE_LIMIT: Duration = Duration::from_secs(5);
 
 #[test]
-fn a_first_and_only_block_whose_answer_never_comes_is_won_by_its_racer() {
+fn a_first_and_only_request_whose_answer_never_comes_is_won_by_its_racer() {
+    for whole in [0, 1024] {
+        first_and_only_request_stalls(whole);
+    }
+}
+
+/// The case above: 100 bytes sent whole if `whole` allows it, else as a block.
+fn first_and_only_request_stalls(whole: usize) {
     let fake = Fake::start();
     fake.set(|s| {
         s.stall_block.insert(0);
@@ -376,7 +458,7 @@ fn a_first_and_only_block_whose_answer_never_comes_is_won_by_its_racer() {
     let data = bytes(100);
 
     let start = Instant::now();
-    let mut upload = BlockUpload::new(&url, UploadOptions { silence: SILENCE, ..upload_options(2, 2) }).unwrap();
+    let mut upload = BlockUpload::new(&url, UploadOptions { silence: SILENCE, whole, ..upload_options(2, 2) }).unwrap();
     upload.write_all(&data).unwrap();
     let uploaded = upload.finish().unwrap();
 
@@ -456,14 +538,14 @@ fn when_every_racer_of_a_block_is_silent_the_upload_waits_until_stopped() {
 
     let mut upload = BlockUpload::new(&url, UploadOptions { silence: SILENCE, ..upload_options(2, 2) }).unwrap();
     upload.write_all(&bytes(100)).unwrap();
-    let stopper = upload.stopper();
+    let control = upload.control();
     let finishing = std::thread::spawn(move || upload.finish());
     fake.wait_until(|s| s.block_puts.len() == RACERS);
     std::thread::sleep(SILENCE * 3);
 
     assert!(!finishing.is_finished(), "a silent answer is never given up");
     assert_eq!(fake.inner().block_puts.len(), RACERS, "no request past the racers, no try again");
-    stopper.stop(ghartifact::Error::Stalled);
+    control.stop(ghartifact::Error::Stalled);
     let start = Instant::now();
     let stopped = finishing.join().unwrap().unwrap_err();
     assert!(start.elapsed() < STALL_CASE_LIMIT, "{:?}", start.elapsed());
@@ -592,19 +674,18 @@ fn a_failed_range_is_read_again_on_a_new_connection_then_fails_loudly() {
 }
 
 #[test]
-fn progress_hears_every_block_once_with_a_growing_count() {
-    let fake = Fake::start();
-    let url = service(&fake).create("counted", Some("application/zip"), None).unwrap();
-    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let into = Arc::clone(&heard);
-    let options = UploadOptions { progress: Some(Progress(Arc::new(move |sent| into.lock().unwrap().push(sent)))), ..upload_options(3, 2) };
-    let mut upload = BlockUpload::new(&url, options).unwrap();
-    upload.write_all(&bytes(5_000)).unwrap();
-    let uploaded = upload.finish().unwrap();
-    let heard = heard.lock().unwrap().clone();
-    assert_eq!(heard.len() as u64, uploaded.blocks);
-    assert!(heard.windows(2).all(|pair| pair[0] < pair[1]), "{heard:?}");
-    assert_eq!(heard.last(), Some(&5_000));
+fn progress_hears_the_counts_of_full_blocks_however_the_bytes_were_cut() {
+    for least_block in [100, 1024] {
+        let fake = Fake::start();
+        let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let into = Arc::clone(&heard);
+        let progress = Some(Progress(Arc::new(move |sent| into.lock().unwrap().push(sent))));
+        let mut upload =
+            BlockUpload::new(&fake.url("counted", 0), UploadOptions { least_block, progress, ..upload_options(3, 2) }).unwrap();
+        upload.write_all(&bytes(5_000)).unwrap();
+        upload.finish().unwrap();
+        assert_eq!(*heard.lock().unwrap(), [1024, 2048, 3072, 4096, 5_000]);
+    }
 }
 
 #[test]

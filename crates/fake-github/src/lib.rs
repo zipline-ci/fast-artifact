@@ -1,9 +1,9 @@
 //! An in-process fake of GitHub's artifact side, on a local port, for tests and the benchmark.
 //!
 //! It answers the artifact service's Twirp JSON methods, Azure block blob uploads (blocks, then
-//! the block list, refusing unknown block ids), ranged and whole reads of blobs, and the two REST
-//! calls the download action makes with a token: the run's artifact list and the artifact's
-//! download redirect. Tests set failures on it: 503s on service calls, failing blocks, held block
+//! the block list, refusing unknown block ids, or a whole blob in one request), ranged and whole
+//! reads of blobs, and the two REST calls the download action makes with a token: the run's
+//! artifact list and the artifact's download redirect. Tests set failures on it: 503s on service calls, failing blocks, held block
 //! uploads, stalled ranges, expired signatures and stale signed URLs.
 //!
 //! The REST API lives under `/api`, so `GITHUB_API_URL` is [`Fake::api`]. A blob's content type
@@ -118,13 +118,13 @@ pub struct Inner {
     pub stall_every: bool,
     /// Block uploads held so now.
     pub stalled_blocks: usize,
-    /// Block uploads are held while this is set.
+    /// Block uploads and range reads are held while this is set.
     pub gate_closed: bool,
     pub in_flight: usize,
     pub max_in_flight: usize,
-    /// The block index of every block upload, in arrival order.
+    /// The block index of every block upload, in arrival order; 0 for a whole blob.
     pub block_puts: Vec<u64>,
-    /// The block ids and content type of every block list committed.
+    /// The block ids and content type of every block list committed; no ids for a whole blob.
     pub commits: Vec<(Vec<String>, String)>,
     /// The signature a download URL needs; others are answered 403.
     pub sig: u64,
@@ -185,6 +185,7 @@ impl Fake {
                 let state = Arc::clone(&serving);
                 let base = base.clone();
                 state.inner.lock().unwrap_or_else(PoisonError::into_inner).connections += 1;
+                state.changed.notify_all();
                 thread::spawn(move || serve(&state, &base, stream));
             }
         });
@@ -485,6 +486,7 @@ fn route(state: &State, base: &str, request: &Request) -> Answer {
     match (request.method.as_str(), request.query.get("comp").map(String::as_str)) {
         ("PUT", Some("block")) => put_block(state, name, request),
         ("PUT", Some("blocklist")) => put_list(state, name, request),
+        ("PUT", None) if request.headers.get("x-ms-blob-type").is_some_and(|kind| kind == "BlockBlob") => put_block(state, name, request),
         ("GET", None) => get_blob(state, name, request),
         _ => Answer::new(400, "unknown blob operation"),
     }
@@ -655,9 +657,10 @@ fn block_index(id: &str) -> u64 {
     std::str::from_utf8(&raw[36..]).expect("an ASCII block index").parse().expect("a numeric block index")
 }
 
+/// A block, or the whole blob when the request names no block.
 fn put_block(state: &State, name: &str, request: &Request) -> Answer {
-    let id = request.query.get("blockid").expect("a block id").clone();
-    let index = block_index(&id);
+    let id = request.query.get("blockid").cloned();
+    let index = id.as_deref().map_or(0, block_index);
     let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
     inner.block_puts.push(index);
     if let Some(left) = inner.fail_block.get_mut(&index).filter(|left| **left > 0) {
@@ -684,9 +687,25 @@ fn put_block(state: &State, name: &str, request: &Request) -> Answer {
     thread::sleep(delay);
     let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
     inner.in_flight -= 1;
-    inner.blobs.entry(name.to_owned()).or_default().staged.insert(id, request.body.clone());
+    match id {
+        Some(id) => {
+            inner.blobs.entry(name.to_owned()).or_default().staged.insert(id, request.body.clone());
+        }
+        None => commit(&mut inner, name, request, (Vec::new(), request.body.clone())),
+    }
     state.changed.notify_all();
     Answer::new(201, "")
+}
+
+/// Makes `data`, of the blocks `ids`, the bytes of blob `name`, with the content type `request` sets.
+fn commit(inner: &mut Inner, name: &str, request: &Request, (ids, data): (Vec<String>, Vec<u8>)) {
+    let content_type = request.headers.get("x-ms-blob-content-type").cloned().unwrap_or_default();
+    let blob = inner.blobs.entry(name.to_owned()).or_default();
+    blob.data = Arc::new(data);
+    blob.staged.clear();
+    blob.content_disposition = disposition(name, &content_type);
+    blob.content_type = content_type.clone();
+    inner.commits.push((ids, content_type));
 }
 
 fn put_list(state: &State, name: &str, request: &Request) -> Answer {
@@ -703,12 +722,7 @@ fn put_list(state: &State, name: &str, request: &Request) -> Answer {
         };
         data.extend_from_slice(block);
     }
-    blob.data = Arc::new(data);
-    blob.staged.clear();
-    blob.content_type = request.headers.get("x-ms-blob-content-type").cloned().unwrap_or_default();
-    blob.content_disposition = disposition(name, &blob.content_type);
-    let content_type = blob.content_type.clone();
-    inner.commits.push((ids, content_type));
+    commit(&mut inner, name, request, (ids, data));
     state.changed.notify_all();
     Answer::new(201, "")
 }
@@ -753,6 +767,10 @@ fn get_blob(state: &State, name: &str, request: &Request) -> Answer {
             inner = state.changed.wait_timeout(inner, HANG).unwrap_or_else(PoisonError::into_inner).0;
         }
         inner.stalled -= 1;
+    }
+    let deadline = Instant::now() + HANG;
+    while inner.gate_closed && !inner.released && Instant::now() < deadline {
+        inner = state.changed.wait_timeout(inner, HANG).unwrap_or_else(PoisonError::into_inner).0;
     }
     let delay = inner.range_delay;
     let last = last.min(total - 1);

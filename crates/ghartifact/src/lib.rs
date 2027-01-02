@@ -10,6 +10,7 @@
 
 mod blob;
 mod http;
+mod line;
 mod names;
 mod rest;
 mod service;
@@ -22,7 +23,7 @@ pub use names::{mime_type, validate_name, validate_path};
 pub use rest::{Listing, Rest, RestArtifact, RestConfig, RestRetry, Run};
 pub use service::{Artifact, BackendIds, Config, Filter, Service, TwirpRetry, latest, user_agent, user_agent_of};
 pub use time::{Retention, format_timestamp, parse_timestamp};
-pub use upload::{BlockUpload, Progress, Stopper, UploadOptions, Uploaded};
+pub use upload::{BlockUpload, CONNECTIONS, Control, Progress, UploadOptions, Uploaded};
 
 use std::sync::Arc;
 

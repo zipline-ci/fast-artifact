@@ -297,8 +297,14 @@ Download:
   the same files. A `compression-level` of 0 stores; any other level `L` runs libdeflate's
   level `L + 1`, which makes a zip no larger than zlib's level `L` and makes it faster. Files are
   read and compressed on every core in 4 MiB chunks.
-- Upload sends its 8 MiB blocks on 8 connections when `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` is
-  not set, where the stock action uses 5; when it is set, the stock rules and caps apply.
+- Upload sends its blocks on 16 connections when `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` is not
+  set, where the stock action uses 5; when it is set, the stock rules and caps apply. A block holds
+  44 KiB to 8 MiB, as much as there is for each free connection, where the stock action's all hold
+  8 MiB, and a zip of up to 132 KiB is sent in one request without a block list. The log counts the
+  bytes sent at each 8 MiB, as the stock action's does.
+- Upload makes the zip while the artifact is being created, where the stock action makes it
+  after. Nothing is sent before the artifact is created, the lines come in the stock order, and an
+  artifact that could not be created fails with the stock line, whatever became of the zip.
 - Every request, service, REST, block and range alike, waits at most 30 seconds to connect and
   30 seconds for each byte it sends to be taken, and every request but a block upload 30
   seconds for each byte of its answer: the stock download's stall time,

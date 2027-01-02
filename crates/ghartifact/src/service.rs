@@ -259,6 +259,7 @@ pub struct Service {
 impl Service {
     /// A client calling as `config` says.
     pub fn new(config: Config) -> Self {
+        http::ready();
         Self { agent: http::agent(&config.user_agent, 1, config.silence), config }
     }
 

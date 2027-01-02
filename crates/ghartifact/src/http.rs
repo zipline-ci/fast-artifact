@@ -3,17 +3,21 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::mem;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustls::crypto::CryptoProvider;
 use rustls::crypto::aws_lc_rs::{self, kx_group};
 use ureq::Agent;
-use ureq::config::ConfigBuilder;
-use ureq::http::Response;
+use ureq::config::{Config, ConfigBuilder};
+use ureq::http::uri::Authority;
+use ureq::http::{Response, Uri};
 use ureq::tls::TlsConfig;
 use ureq::typestate::AgentScope;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport};
 
 use crate::Error;
 
@@ -88,6 +92,40 @@ pub(crate) fn tls() -> TlsConfig {
     TlsConfig::builder().unversioned_rustls_crypto_provider(Arc::new(CryptoProvider { kx_groups, ..provider })).build()
 }
 
+/// Starts gathering what the first TLS connection of this process draws its keys from: that takes
+/// some 30 ms, which pass while the service is asked, at a plain address perhaps.
+pub(crate) fn ready() {
+    // Where no thread starts the first connection gathers it.
+    let _ = thread::Builder::new().name("tls-ready".into()).spawn(|| aws_lc_rs::default_provider().secure_random.fill(&mut [0; 32]));
+}
+
+/// One lookup of a host's address, shared by every connection opened with it or a clone of it.
+///
+/// Connections opened all at once would each ask the name server, which may drop some of so many
+/// questions, and the system asks a dropped one again after 5 s.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Lookup(Arc<OnceLock<Option<(Authority, ResolvedSocketAddrs)>>>);
+
+impl Lookup {
+    /// An agent like `agent` that looks its host up here.
+    pub fn of(&self, agent: &Agent) -> Agent {
+        Agent::with_parts(agent.config().clone(), DefaultConnector::default(), self.clone())
+    }
+}
+
+impl Resolver for Lookup {
+    fn resolve(&self, uri: &Uri, config: &Config, timeout: NextTimeout) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let found = self.0.get_or_init(|| {
+            let found = DefaultResolver::default().resolve(uri, config, timeout).ok()?;
+            Some((uri.authority()?.clone(), found))
+        });
+        match found {
+            Some((host, found)) if Some(host) == uri.authority() => Ok(found.clone()),
+            _ => DefaultResolver::default().resolve(uri, config, timeout),
+        }
+    }
+}
+
 /// An agent for block uploads, keeping one connection open: given up when resolving, connecting
 /// or one write waits `silence`, but never while it waits for its answer, which a block upload's
 /// race watches instead.
@@ -108,6 +146,55 @@ pub(crate) fn sending_agent(user_agent: &str, silence: Duration) -> Agent {
 /// An agent like `agent` with no open connections, for a retry that must not reuse one.
 pub(crate) fn fresh(agent: &Agent) -> Agent {
     agent.config().new_agent()
+}
+
+/// An agent like `agent` that is connected to the host of `url`, if it can be reached: its first
+/// request takes that connection when it goes there. Nothing is sent.
+pub(crate) fn connected(agent: &Agent, url: &str, lookup: &Lookup) -> Agent {
+    let agent = Agent::with_parts(agent.config().clone(), Kept::default(), lookup.clone());
+    // It always fails: [`Kept`] says so once it is connected.
+    let _ = agent.get(url).call();
+    agent
+}
+
+/// Connects as agents do, but keeps the first connection and fails the request it was made for,
+/// for the second to take.
+#[derive(Debug, Default)]
+struct Kept {
+    connector: DefaultConnector,
+    first: Mutex<First>,
+}
+
+/// The first connection of a [`Kept`].
+#[derive(Debug, Default)]
+enum First {
+    /// Not made yet.
+    #[default]
+    Due,
+    /// Made to this scheme, host and port.
+    Made(String, Box<dyn Transport>),
+    /// Taken, or not to be had.
+    Gone,
+}
+
+impl Connector for Kept {
+    type Out = Box<dyn Transport>;
+
+    fn connect(&self, details: &ConnectionDetails<'_>, chained: Option<()>) -> Result<Option<Self::Out>, ureq::Error> {
+        let place = format!("{:?} {:?}", details.uri.scheme(), details.uri.authority());
+        let first = mem::replace(&mut *lock(&self.first), First::Gone);
+        if let First::Made(to, connection) = first {
+            if to == place {
+                return Ok(Some(connection));
+            }
+        } else if let First::Due = first {
+            if let Some(connection) = self.connector.connect(details, chained)? {
+                *lock(&self.first) = First::Made(place, Box::new(connection));
+            }
+            return Err(ureq::Error::ConnectionFailed);
+        }
+        Ok(self.connector.connect(details, chained)?.map(|connection| Box::new(connection) as Self::Out))
+    }
 }
 
 /// The URL without its query, which holds the signature.
@@ -186,11 +273,12 @@ pub(crate) struct Put<'a> {
 }
 
 /// Sends `put`, trying again by `retry` on what the Azure storage SDK retries: connection
-/// failures, 500 and 503. Each retry opens a connection of its own.
-pub(crate) fn put(agent: &Agent, put: &Put<'_>, retry: &Retry) -> Result<(), Error> {
+/// failures, 500 and 503. Each retry opens a connection of its own. A try whose answer is silent
+/// for `silence` fails.
+pub(crate) fn put(agent: &Agent, put: &Put<'_>, retry: &Retry, silence: Duration) -> Result<(), Error> {
     let mut failed = 0;
     loop {
-        let tried = if failed == 0 { put_once(agent, put) } else { put_once(&fresh(agent), put) };
+        let tried = if failed == 0 { put_once(agent, put, silence) } else { put_once(&fresh(agent), put, silence) };
         let Err(failure) = tried else { return Ok(()) };
         let (again, error) = *failure;
         failed += 1;
@@ -205,8 +293,8 @@ pub(crate) fn put(agent: &Agent, put: &Put<'_>, retry: &Retry) -> Result<(), Err
 pub(crate) type PutFailure = Box<(bool, Error)>;
 
 /// Sends `put` once on `agent`.
-pub(crate) fn put_once(agent: &Agent, put: &Put<'_>) -> Result<(), PutFailure> {
-    let mut request = agent.put(put.url);
+fn put_once(agent: &Agent, put: &Put<'_>, silence: Duration) -> Result<(), PutFailure> {
+    let mut request = agent.put(put.url).config().timeout_per_read(Some(silence)).build();
     for (name, value) in put.headers {
         request = request.header(*name, *value);
     }
@@ -243,6 +331,15 @@ fn answered(put: &Put<'_>, sent: Result<Response<ureq::Body>, ureq::Error>) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_is_looked_up_once_and_another_one_by_itself() {
+        let lookup = Lookup::default();
+        let config = Agent::config_builder().build();
+        let found = |url: &str| lookup.resolve(&url.parse().unwrap(), &config, NextTimeout::default()).unwrap()[0].port();
+        assert_eq!([found("http://127.0.0.1:1"), found("http://127.0.0.1:2"), found("http://127.0.0.1:1/x")], [1, 2, 1]);
+        assert!(lookup.clone().0.get().unwrap().as_ref().is_some_and(|(host, _)| host == "127.0.0.1:1"));
+    }
 
     #[test]
     fn retry_waits_grow_like_the_azure_sdk() {

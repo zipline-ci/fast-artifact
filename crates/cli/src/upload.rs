@@ -13,18 +13,16 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::Instant;
 
 use ghartifact::{BlockUpload, Progress, Service, UploadOptions};
 use inputs::upload::{self as stock, UploadInputs};
-use inputs::{SearchOptions, SearchResult, js, retention, zip};
+use inputs::{Log, SearchOptions, SearchResult, js, retention, zip};
 
 use crate::Error;
 use crate::context::{self, Context};
 use crate::stall::{self, Watchdog};
-
-/// Upload connections when `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` is not set.
-const CONNECTIONS: usize = 8;
 
 /// Bytes of input a pack chunk holds, and bytes read at a time from an unzipped file.
 pub const CHUNK: usize = 4 << 20;
@@ -76,10 +74,10 @@ pub fn libdeflate_level(zlib_level: u8) -> u8 {
 
 /// Upload connections, and the line saying why, from `ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY` as
 /// `getConcurrency` reads it on a machine of `cpus`: a number of at least 1, held to 32, or to
-/// 16 a CPU up to 300 past four CPUs. Unset, it is [`CONNECTIONS`].
+/// 16 a CPU up to 300 past four CPUs. Unset, it is [`ghartifact::CONNECTIONS`].
 pub fn upload_connections(value: &str, cpus: usize) -> Result<(usize, Option<String>), Error> {
     if value.is_empty() {
-        return Ok((CONNECTIONS, None));
+        return Ok((ghartifact::CONNECTIONS, None));
     }
     let cap = if cpus > 4 { (16 * cpus).min(300) } else { 32 };
     let asked = js::parse_int(value, None)
@@ -173,36 +171,15 @@ fn upload_artifact(cx: &Context, inputs: &UploadInputs, found: &SearchResult) ->
     if let Some(warning) = &expiry.warning {
         cx.lines.emit(warning);
     }
-    let url = service.create(&name, typed.then_some(mime_type), expiry.at.map(context::system_time))?;
-    if inputs.archive {
-        cx.lines.debug(format!("Creating Artifact archive with compressionLevel: {zlib_level}"));
-    } else {
-        cx.lines.debug(format!("Creating raw file upload stream for: {}", found.files_to_upload[0]));
-    }
-    if typed {
-        cx.lines.info(format!("Uploading artifact: {file_name}"));
-    }
-    let (connections, why) = upload_connections(&cx.var("ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY"), cores())?;
-    if let Some(why) = why {
-        cx.lines.info(why);
-    }
+    let concurrency = upload_connections(&cx.var("ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY"), cores());
+    let connections = concurrency.as_ref().map_or(1, |read| read.0);
     let block_size = cx.tuning.block_size;
-    cx.lines.debug(if typed {
-        format!(
-            "Uploading artifact to blob storage with maxConcurrency: {connections}, bufferSize: {block_size}, contentType: {content_type}"
-        )
-    } else {
-        format!("Uploading artifact zip to blob storage with maxConcurrency: {connections}, bufferSize: {block_size}")
-    });
-    cx.lines.info("Beginning upload of artifact content to blob storage");
-    let timeout_ms = stall::upload_timeout_ms(&cx.var("ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS"))?;
-    let lines = Arc::clone(&cx.lines);
     let last = Arc::new(Mutex::new(Instant::now()));
-    let progressed = Arc::clone(&last);
+    let (lines, progressed) = (Arc::clone(&cx.lines), Arc::clone(&last));
     let options = UploadOptions {
         block_size,
         connections,
-        queue: connections,
+        store: cx.env.var("FAST_ARTIFACT_STORE").filter(|store| !store.is_empty()),
         content_type: content_type.to_owned(),
         retry: cx.tuning.storage,
         silence: cx.tuning.silence,
@@ -211,16 +188,56 @@ fn upload_artifact(cx: &Context, inputs: &UploadInputs, found: &SearchResult) ->
             lines.info(format!("Uploaded bytes {sent}"));
             *progressed.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
         }))),
+        ..UploadOptions::default()
     };
-    let mut upload = BlockUpload::new(&url, options)?;
-    let watchdog = Watchdog::start(timeout_ms, last, upload.stopper())?;
-    let sent = if inputs.archive {
-        let level = libdeflate_level(zlib_level);
-        send_zip(cx, &entries, level, &mut upload)
-    } else {
-        send_file(cx, &found.files_to_upload[0], &mut upload)
+    let mut upload = BlockUpload::unopened(options)?;
+    let control = upload.control();
+    let begin = |url: &str| {
+        if inputs.archive {
+            cx.lines.debug(format!("Creating Artifact archive with compressionLevel: {zlib_level}"));
+        } else {
+            cx.lines.debug(format!("Creating raw file upload stream for: {}", found.files_to_upload[0]));
+        }
+        if typed {
+            cx.lines.info(format!("Uploading artifact: {file_name}"));
+        }
+        if let Some(why) = concurrency?.1 {
+            cx.lines.info(why);
+        }
+        cx.lines.debug(if typed {
+            format!(
+                "Uploading artifact to blob storage with maxConcurrency: {connections}, bufferSize: {block_size}, contentType: {content_type}"
+            )
+        } else {
+            format!("Uploading artifact zip to blob storage with maxConcurrency: {connections}, bufferSize: {block_size}")
+        });
+        cx.lines.info("Beginning upload of artifact content to blob storage");
+        let timeout_ms = stall::upload_timeout_ms(&cx.var("ACTIONS_ARTIFACT_UPLOAD_TIMEOUT_MS"))?;
+        *last.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+        control.open(url);
+        Watchdog::start(timeout_ms, Arc::clone(&last), control.clone())
     };
-    if let Err(error) = sent {
+    // The bytes are made while GitHub creates the artifact, and sent once it has said where to.
+    let (begun, made) = thread::scope(|scope| {
+        let making = scope.spawn(|| {
+            if inputs.archive {
+                send_zip(&entries, libdeflate_level(zlib_level), &mut upload)?;
+            } else {
+                send_file(&found.files_to_upload[0], &mut upload)?;
+            }
+            upload.end();
+            Ok(())
+        });
+        let url = service.create(&name, typed.then_some(mime_type), expiry.at.map(context::system_time));
+        let begun = url.map_err(Error::from).and_then(|url| begin(&url));
+        if begun.is_err() {
+            control.stop(ghartifact::Error::Thread("stopped"));
+        }
+        (begun, making.join().unwrap_or(Err(Error::Panicked)))
+    });
+    let watchdog = begun?;
+    if let Err(error) = made {
+        cx.lines.all(&unmade(&error));
         return Err(upload.abort().map_or(error, Error::Service));
     }
     let uploaded = upload.finish();
@@ -278,28 +295,34 @@ pub fn pack_entries(found: &SearchResult) -> Result<Vec<pack::Entry>, Error> {
         .collect()
 }
 
-/// Packs `entries` into `upload`. A file that cannot be read writes the stock zip error lines;
-/// a sink that fails is the upload's failure, which the caller takes from the upload.
-fn send_zip(cx: &Context, entries: &[pack::Entry], level: u8, upload: &mut BlockUpload) -> Result<(), Error> {
+/// The stock action's lines for the bytes that could not be made because of `error`; none when it
+/// is the upload that failed.
+fn unmade(error: &Error) -> Vec<Log> {
+    match error {
+        Error::Zip(cause) => {
+            vec![Log::Error("An error has occurred while creating the zip file for upload".to_owned()), Log::Info(crate::chain(cause))]
+        }
+        Error::FileRead(cause) => {
+            vec![Log::Error("An error has occurred while reading the file for upload".to_owned()), Log::Error(cause.to_string())]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Packs `entries` into `upload`. A sink that fails is the upload's failure, which the caller
+/// takes from the upload.
+fn send_zip(entries: &[pack::Entry], level: u8, upload: &mut BlockUpload) -> Result<(), Error> {
     let options = pack::Options { level, threads: cores(), chunk: CHUNK };
     match pack::pack(entries, options, upload) {
         Ok(_) => Ok(()),
         Err(pack::Error::Zip(zipfmt::Error::Io(error))) => Err(Error::Send(error)),
-        Err(error) => {
-            cx.lines.emit(&inputs::Log::Error("An error has occurred while creating the zip file for upload".to_owned()));
-            cx.lines.info(crate::chain(&error));
-            Err(Error::Zip(error))
-        }
+        Err(error) => Err(Error::Zip(error)),
     }
 }
 
 /// Streams the file at `path` into `upload` as it is.
-fn send_file(cx: &Context, path: &str, upload: &mut BlockUpload) -> Result<(), Error> {
-    let read_failed = |op: &str, error: io::Error| {
-        cx.lines.emit(&inputs::Log::Error("An error has occurred while reading the file for upload".to_owned()));
-        cx.lines.emit(&inputs::Log::Error(format!("{error}, {op} '{path}'")));
-        Error::FileRead(error)
-    };
+fn send_file(path: &str, upload: &mut BlockUpload) -> Result<(), Error> {
+    let read_failed = |op: &str, error: io::Error| Error::FileRead(io::Error::other(format!("{error}, {op} '{path}'")));
     let mut file = File::open(path).map_err(|error| read_failed("open", error))?;
     let mut buffer = vec![0; CHUNK];
     loop {
@@ -325,7 +348,7 @@ mod tests {
 
     #[test]
     fn upload_connections_follow_the_stock_caps() {
-        assert_eq!(upload_connections("", 4).unwrap(), (8, None));
+        assert_eq!(upload_connections("", 4).unwrap(), (ghartifact::CONNECTIONS, None));
         let (asked, why) = upload_connections("12", 4).unwrap();
         assert_eq!((asked, why.as_deref()), (12, Some("Set concurrency based on the value set in ACTIONS_ARTIFACT_UPLOAD_CONCURRENCY.")));
         let (capped, why) = upload_connections("100", 4).unwrap();
